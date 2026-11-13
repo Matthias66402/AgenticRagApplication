@@ -72,6 +72,11 @@ QUIET_WORDS = re.compile(
     re.IGNORECASE,
 )
 QUIET_WISH_HINT = "Der Nutzer möchte Hauptstraßen meiden"
+# Fester Satz in der Zusammenfassung, solange AVOID_MAIN_ROADS_ENABLED aus ist (note_quiet_disabled)
+QUIET_DISABLED_NOTE = (
+    "Hinweis: Das Meiden von Hauptstraßen ist derzeit abgeschaltet. Die Route ist normal berechnet und kann "
+    "Abschnitte an oder neben Hauptstraßen enthalten."
+)
 # Ausdrücklicher Wunsch, auf demselben Weg zurückzufahren: dann ist eine doppelt befahrene Rundtour gewollt
 SAME_WAY_BACK = re.compile(
     r"(gleiche[nm]?|selbe[nm]?|denselben|derselben|demselben) (weg|strecke|route)"
@@ -636,6 +641,22 @@ def check_quiet_wish(ctx: RunContext[AgentDeps], output: AdventurePlan | Clarifi
     )
 
 
+def note_quiet_disabled(ctx: RunContext[AgentDeps], output: AdventurePlan) -> AdventurePlan:
+    """Ist Hauptstraßen-Meiden abgeschaltet, sagt die Zusammenfassung das fest, statt es dem Modell zu überlassen.
+
+    Abenteuer 225: Nach "gerne auf verkehrsarmen Straßen" schrieb das Modell "Ich habe versucht, verkehrsarme Straßen
+    zu bevorzugen (avoid_main_roads=true), … siehe Notizen", obwohl die Route unverändert normal berechnet war.
+    """
+    if (
+        ctx.deps.settings.avoid_main_roads_enabled
+        or output.transport not in NAMED_ROUTE_TRANSPORT
+        or not user_mentions(ctx, QUIET_WORDS)
+        or QUIET_DISABLED_NOTE in output.summary
+    ):
+        return output
+    return output.model_copy(update={"summary": f"{output.summary.rstrip()} {QUIET_DISABLED_NOTE}"})
+
+
 def check_hut_tour(ctx: RunContext[AgentDeps], output: AdventurePlan) -> None:
     """Hüttenwanderungen von A nach B über `plan_hut_tour`, sonst sucht das Modell Hütten rund um Talorte."""
     if (
@@ -1053,7 +1074,7 @@ def build_agent() -> Agent[AgentDeps, PlannerOutput]:
                 f"Etappen zu lang für {output.transport.value} (max. {limit:g} km/Tag): {days}. "
                 "Teile die Strecke anders auf oder frage den Nutzer nach mehr Tagen."
             )
-        return output
+        return note_quiet_disabled(ctx, output)
 
     return agent
 

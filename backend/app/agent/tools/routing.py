@@ -627,8 +627,9 @@ async def plan_route(
     if avoid_main_roads and not ctx.deps.settings.avoid_main_roads_enabled:
         notes.append(
             "Hauptstraßen meiden ist derzeit abgeschaltet (Kartendienst unzuverlässig): normal geroutet, Abschnitte "
-            "an bzw. neben Hauptstraßen sind möglich. Sag das dem Nutzer, statt eine Route abseits von Hauptstraßen "
-            "zu versprechen; ein erneuter Aufruf ändert daran nichts."
+            "an bzw. neben Hauptstraßen sind möglich. Sag dem Nutzer klar, dass die Funktion abgeschaltet ist; schreib "
+            "nicht, Du hättest verkehrsarme Wege versucht oder bevorzugt, und nenne keine Parameternamen. Ein "
+            "erneuter Aufruf ändert daran nichts."
         )
     elif avoid_main_roads and transport not in ROUTE_TYPES:
         notes.append("avoid_main_roads gilt nur für Rad, MTB und Wandern; normal geroutet.")

@@ -29,6 +29,7 @@ from app.agent.plan_schema import AdventurePlan, ClarificationQuestion, TextAnsw
 from app.agent.planner import (
     DAILY_DISTANCE,
     FIXED_DURATION,
+    QUIET_DISABLED_NOTE,
     QUIET_WORDS,
     ROUTE_WORDS,
     check_blocked_sections,
@@ -41,6 +42,7 @@ from app.agent.planner import (
     check_stage_distances,
     check_stays,
     check_wild_camping_question,
+    note_quiet_disabled,
     planner_agent,
 )
 from app.agent.rate_limit import RateLimitedModel, RequestBudget
@@ -906,6 +908,25 @@ def test_quiet_wish_requires_avoid_main_roads() -> None:
     with pytest.raises(ModelRetry, match="final_plan"):
         check_quiet_wish(quiet_context(wish, quiet), menu)
     check_quiet_wish(quiet_context(wish, normal), menu)
+
+
+def test_quiet_wish_while_disabled_is_stated_in_summary() -> None:
+    """Abenteuer 225: Funktion abgeschaltet, Antwort klang trotzdem nach "verkehrsarm versucht"."""
+    plan = AdventurePlan.model_validate(make_plan() | {"transport": "cycling", "route_ids": ["r-0"]})
+    wish = ["Mit dem Rad über Delmenhorst nach Lemwerder und zurück", "Gerne auf verkehrsarmen Straßen und Wegen."]
+    ctx = quiet_context(wish, {"transport": "cycling", "waypoints": [], "avoid_main_roads": True})
+    ctx.deps.settings = ctx.deps.settings.model_copy(update={"avoid_main_roads_enabled": False})
+
+    noted = note_quiet_disabled(ctx, plan)
+    assert noted.summary.startswith(plan.summary.rstrip()) and noted.summary.endswith(QUIET_DISABLED_NOTE)
+    assert note_quiet_disabled(ctx, noted).summary == noted.summary  # nicht doppelt
+    # Kein Hinweis ohne Wunsch, für Autofahrten oder wenn die Funktion an ist
+    no_wish = quiet_context(wish[:1])
+    no_wish.deps.settings = ctx.deps.settings
+    assert note_quiet_disabled(no_wish, plan) == plan
+    car = plan.model_copy(update={"transport": "car"})
+    assert note_quiet_disabled(ctx, car) == car
+    assert note_quiet_disabled(quiet_context(wish), plan) == plan  # quiet_context schaltet die Funktion ein
 
 
 def test_no_duration_question_with_daily_distance() -> None:
