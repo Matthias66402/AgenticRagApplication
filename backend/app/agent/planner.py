@@ -90,6 +90,8 @@ SAME_WAY_BACK = re.compile(
     r"|auf dem hinweg zurück|hin und zurück auf",
     re.IGNORECASE,
 )
+# Verneinung kurz davor: "aber nicht die gleiche Strecke zurück", "ohne denselben Weg" (Abenteuer 227)
+NEGATION_BEFORE = re.compile(r"\b(nicht|kein\w*|ohne|statt|anstatt|anders als)\b[^.!?,]{0,20}$", re.IGNORECASE)
 # Gewünschte Tagesdistanz ("täglich zwischen 55 und 75 km", "Tagesetappen 60-75 km", "70 km pro Tag") bzw. feste Dauer
 DAILY_DISTANCE = re.compile(
     r"(täglich|tages\w*|pro tag|am tag|je tag)[^.!?]{0,40}?\d+\s*km|\d+\s*km[^.!?]{0,20}?(pro tag|am tag|täglich)",
@@ -374,6 +376,18 @@ def user_mentions(ctx: RunContext[AgentDeps], pattern: re.Pattern[str]) -> bool:
         if isinstance(message, ModelRequest)
         for part in message.parts
         if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+    )
+
+
+def wants_same_way_back(ctx: RunContext[AgentDeps]) -> bool:
+    """Wünscht der Nutzer ausdrücklich denselben Weg zurück (nicht verneint wie "nicht die gleiche Strecke")?"""
+    return any(
+        not NEGATION_BEFORE.search(part.content[: match.start()])
+        for message in ctx.messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+        for match in SAME_WAY_BACK.finditer(part.content)
     )
 
 
@@ -814,7 +828,7 @@ def check_round_trip(ctx: RunContext[AgentDeps], output: AdventurePlan) -> None:
     Oldenburg; Apen liegt hinter Bad Zwischenahn, 47 von 54 km wurden zweimal gefahren. Mit dem Hinweis von
     `plan_route` allein ist das nicht sicher: Er geht zwischen vielen Aufrufen leicht unter.
     """
-    if user_mentions(ctx, SAME_WAY_BACK) or output_rejected(ctx, "final_plan", ROUND_TRIP_HINT):
+    if wants_same_way_back(ctx) or output_rejected(ctx, "final_plan", ROUND_TRIP_HINT):
         return
     track = [point for rid in dict.fromkeys(output.route_ids) for point in ctx.deps.routes.get(rid, [])]
     if not is_loop(track):
@@ -824,7 +838,9 @@ def check_round_trip(ctx: RunContext[AgentDeps], output: AdventurePlan) -> None:
         raise ModelRetry(
             f"{ROUND_TRIP_HINT}: {doubled:.0f} von {total:.0f} km werden hin und zurück gefahren. Wähle "
             "Zwischenorte, die eine Schleife bilden (seitlich versetzt statt hintereinander auf einer Linie), rufe "
-            "`plan_route` damit auf und gib den Plan mit der neuen route_id aus. Geht es nicht anders (z. B. "
+            "`plan_route` damit auf und gib den Plan mit der neuen route_id aus. Soll nur der Hinweg einem Fernweg "
+            "folgen, route Hin- und Rückweg mit zwei Aufrufen (route_name nur beim Hinweg, der Rückweg über seitlich "
+            "versetzte Zwischenorte) und übernimm beide route_ids in dieser Reihenfolge. Geht es nicht anders (z. B. "
             "Sackgasse), nenne den doppelt gefahrenen Abschnitt in den Notizen."
         )
 

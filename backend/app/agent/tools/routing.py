@@ -281,16 +281,24 @@ def doubled_km(geometry: list[list[float]]) -> tuple[float, float]:
     return doubled * DOUBLED_STEP_M / 1000, len(samples) * DOUBLED_STEP_M / 1000
 
 
-def loop_note(doubled: float, total: float) -> str | None:
+def loop_note(doubled: float, total: float, route_name: str | None = None) -> str | None:
     """Hinweis für den Agenten, wenn eine Rundtour zu großen Teilen auf demselben Weg zurückführt."""
     if not total or doubled / total < LOOP_MAX_DOUBLED_SHARE:
         return None
-    return (
+    note = (
         f"Rundtour: {doubled:.0f} von {total:.0f} km ({100 * doubled / total:.0f} %) führen hin und zurück über "
         "dieselbe Strecke. Wünscht der Nutzer einen Rundkurs bzw. anderen Rückweg, wähle Zwischenorte, die eine "
         "Schleife bilden (seitlich versetzt statt hintereinander auf einer Linie; nicht über einen Ort hinaus und "
         "denselben Weg zurück), und rufe `plan_route` erneut auf."
     )
+    if route_name:
+        # Abenteuer 227: route_name gilt für alle Teilstücke, also auch für den Rückweg
+        note += (
+            f" route_name „{route_name}“ gilt für alle Teilstücke, auch den Rückweg. Soll nur der Hinweg dem "
+            "Fernweg folgen, route Hin- und Rückweg mit zwei Aufrufen (route_name nur beim Hinweg) und übernimm "
+            "beide route_ids in dieser Reihenfolge."
+        )
+    return note
 
 
 def _estimate(waypoints: list[Coordinate], transport: TransportMode, reason: str) -> dict[str, Any]:
@@ -785,7 +793,7 @@ async def plan_route(
     if len(waypoints) > 2 and is_loop(track):
         doubled, total = doubled_km(track)
         result["round_trip"] = {"doubled_km": round(doubled, 1), "doubled_pct": round(100 * doubled / (total or 1))}
-        if note := loop_note(doubled, total):
+        if note := loop_note(doubled, total, route_name):
             notes.append(note)
     if notes:
         result["note"] = " ".join(notes)

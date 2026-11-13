@@ -23,6 +23,7 @@ from app.agent.tools.routing import (
     Coordinate,
     elevation_gain,
     estimate_hiking_time,
+    loop_note,
     plan_route,
     walking_hours,
 )  # fmt: skip
@@ -372,7 +373,14 @@ async def test_round_trip_back_on_same_way_is_reported(ctx) -> None:
     respx.post(ORS_URL.format(profile="cycling-regular")).respond(json=there_and_back)
     result = await plan_route(ctx, [START, VIA, END, START], TransportMode.cycling)
     assert result["round_trip"]["doubled_pct"] > 90
-    assert "Schleife" in result["note"]
+    assert "Schleife" in result["note"] and "route_name" not in result["note"]
+
+
+def test_loop_note_explains_route_name_for_both_ways() -> None:
+    """Abenteuer 227: Mit route_name folgt auch der Rückweg dem Fernweg."""
+    assert loop_note(5, 59) is None
+    note = loop_note(50, 59, "Hunteradweg")
+    assert note and "„Hunteradweg“ gilt für alle Teilstücke" in note and "zwei Aufrufen" in note
 
 
 @respx.mock

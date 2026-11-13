@@ -1032,6 +1032,21 @@ def test_round_trip_on_same_way_back_is_rejected_once() -> None:
     ])  # fmt: skip
     check_round_trip(same_way, plan.model_copy(update={"route_ids": ["r-210"]}))
 
+    # Abenteuer 227: verneinter Wunsch zählt nicht als "derselbe Weg zurück"
+    for text in (
+        "Entlang des Hunteradwegs bis Elsfleth, zurück auf verkehrsarmen Wegen, aber nicht die gleiche Strecke zurück.",
+        "Nach Apen, aber ohne denselben Weg zurück",
+        "Bitte keine gleiche Route zurück",
+    ):
+        negated = SimpleNamespace(deps=ctx.deps, messages=[ModelRequest(parts=[UserPromptPart(content=text)])])
+        with pytest.raises(ModelRetry, match="route_name nur beim Hinweg"):
+            check_round_trip(negated, plan.model_copy(update={"route_ids": ["r-210"]}))
+    # Verneinung an anderer Stelle hebt einen ausdrücklichen Wunsch nicht auf
+    mixed = SimpleNamespace(deps=ctx.deps, messages=[
+        ModelRequest(parts=[UserPromptPart(content="Nicht zu schnell, und auf derselben Strecke zurück")]),
+    ])  # fmt: skip
+    check_round_trip(mixed, plan.model_copy(update={"route_ids": ["r-210"]}))
+
 
 def test_route_wish_hint_comes_once_per_run() -> None:
     """Kein Fernweg für "entlang der Hunte": Nach einem Hinweis geht der Plan durch, statt dass das Modell nach drei
