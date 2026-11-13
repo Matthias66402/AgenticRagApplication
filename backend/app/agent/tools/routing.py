@@ -47,6 +47,9 @@ GUIDED_CONCURRENCY = 3
 QUIET_ROUNDS = 3
 QUIET_DETOUR_COST = 0.5
 QUIET_MAX_DETOUR = 0.4
+# Anfang des Hinweises, wenn avoid_main_roads per AVOID_MAIN_ROADS_ENABLED abgeschaltet ist; solche Routen zählen im
+# Planer nicht als ruhig berechnet (Abenteuer 225)
+MAIN_ROADS_DISABLED = "Hauptstraßen meiden ist derzeit abgeschaltet"
 # Rundtour: Start und Ziel höchstens LOOP_END_KM auseinander. Doppelt gefahren ist ein Punkt der Route, wenn ein
 # mindestens DOUBLED_MIN_GAP_M weiter entlang der Route liegender Punkt höchstens DOUBLED_NEAR_M neben ihm liegt
 # (Abtastung alle DOUBLED_STEP_M). Ab LOOP_MAX_DOUBLED_SHARE doppelt gefahren gilt sie als Hin- und Rückweg.
@@ -626,7 +629,7 @@ async def plan_route(
     main_roads: dict[str, Any] | None = None
     if avoid_main_roads and not ctx.deps.settings.avoid_main_roads_enabled:
         notes.append(
-            "Hauptstraßen meiden ist derzeit abgeschaltet (Kartendienst unzuverlässig): normal geroutet, Abschnitte "
+            f"{MAIN_ROADS_DISABLED} (Kartendienst unzuverlässig): normal geroutet, Abschnitte "
             "an bzw. neben Hauptstraßen sind möglich. Sag dem Nutzer klar, dass die Funktion abgeschaltet ist; schreib "
             "nicht, Du hättest verkehrsarme Wege versucht oder bevorzugt, und nenne keine Parameternamen. Ein "
             "erneuter Aufruf ändert daran nichts."

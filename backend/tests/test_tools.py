@@ -346,6 +346,8 @@ async def test_avoid_main_roads_not_for_car(ctx) -> None:
 @respx.mock
 async def test_avoid_main_roads_switched_off(ctx) -> None:
     """Abgeschaltet (Overpass unzuverlässig): normal mit ORS geroutet, ohne Overpass, mit ehrlichem Hinweis."""
+    # Unabhängig von einer lokalen .env mit AVOID_MAIN_ROADS_ENABLED=true
+    ctx.deps.settings = ctx.deps.settings.model_copy(update={"avoid_main_roads_enabled": False})
     overpass = respx.post(url__startswith="https://overpass").respond(json=MAIN_ROAD)
     respx.post(ORS_URL.format(profile="cycling-regular")).respond(json=ORS_OK)
     result = await plan_route(ctx, [START, END], TransportMode.cycling, avoid_main_roads=True)

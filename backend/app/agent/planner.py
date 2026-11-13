@@ -40,7 +40,14 @@ from app.agent.tools.geocode import geocode
 from app.agent.tools.huts import MIN_HUT_TOUR_KM, plan_hut_tour
 from app.agent.tools.named_route import catalog_overview
 from app.agent.tools.research import research_knowledge
-from app.agent.tools.routing import LOOP_MAX_DOUBLED_SHARE, doubled_km, estimate_hiking_time, is_loop, plan_route
+from app.agent.tools.routing import (
+    LOOP_MAX_DOUBLED_SHARE,
+    MAIN_ROADS_DISABLED,
+    doubled_km,
+    estimate_hiking_time,
+    is_loop,
+    plan_route,
+)
 from app.agent.tools.sun import sun_times
 from app.agent.tools.transit import find_train_connections
 from app.agent.tools.weather import get_weather
@@ -585,7 +592,10 @@ def check_route_wish(ctx: RunContext[AgentDeps], output: AdventurePlan) -> None:
 
 
 def quiet_route_ids(messages: list[ModelMessage]) -> set[str]:
-    """route_ids aus `plan_route`-Aufrufen mit avoid_main_roads in diesen Nachrichten."""
+    """route_ids aus `plan_route`-Aufrufen mit avoid_main_roads in diesen Nachrichten.
+
+    Routen aus der Zeit, in der die Funktion abgeschaltet war, zählen nicht: Sie sind normal geroutet (Abenteuer 225).
+    """
     calls = {
         part.tool_call_id
         for message in messages
@@ -601,7 +611,19 @@ def quiet_route_ids(messages: list[ModelMessage]) -> set[str]:
         for part in message.parts
         if isinstance(part, ToolReturnPart) and part.tool_call_id in calls
         and isinstance(part.content, dict) and "route_id" in part.content
+        and MAIN_ROADS_DISABLED not in str(part.content.get("note", ""))
     }  # fmt: skip
+
+
+def current_user_mentions(ctx: RunContext[AgentDeps], pattern: re.Pattern[str]) -> bool:
+    """Passt das Muster auf die Nutzernachricht dieses Laufs (ohne frühere Nachrichten des Abenteuers)?"""
+    return any(
+        pattern.search(part.content)
+        for message in current_run(ctx)
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+    )
 
 
 def check_quiet_wish(ctx: RunContext[AgentDeps], output: AdventurePlan | ClarificationQuestion | TextAnswer) -> None:
@@ -624,8 +646,10 @@ def check_quiet_wish(ctx: RunContext[AgentDeps], output: AdventurePlan | Clarifi
                 "Plan mit dieser route_id über `final_plan` aus, statt per Text Varianten zur Auswahl zu stellen; "
                 "nenne Länge und km an Hauptstraßen aus `main_roads` in der Zusammenfassung."
             )
-        return
-    if isinstance(output, AdventurePlan):
+        # Abenteuer 225: Wunsch in dieser Nachricht, aber nur eine alte, normal geroutete Route und ein Auswahlmenü
+        if not current_user_mentions(ctx, QUIET_WORDS) or quiet_route_ids(ctx.messages) or not route_results(ctx):
+            return
+    elif isinstance(output, AdventurePlan):
         if output.transport not in NAMED_ROUTE_TRANSPORT or used_tool(ctx, "plan_hut_tour"):
             return
         named = {result["route_id"] for result in route_results(ctx) if "named_route" in result}

@@ -44,11 +44,12 @@ from app.agent.planner import (
     check_wild_camping_question,
     note_quiet_disabled,
     planner_agent,
+    quiet_route_ids,
 )
 from app.agent.rate_limit import RateLimitedModel, RequestBudget
 from app.agent.research import research_agent
 from app.agent.tools import weather as weather_module
-from app.agent.tools.routing import BROUTER_URL, ORS_URL
+from app.agent.tools.routing import BROUTER_URL, MAIN_ROADS_DISABLED, ORS_URL
 from app.agent.tools.transit import WEEKDAYS, next_timetable_change
 from app.config import get_settings
 from app.evaluation.planner import retry_feedback
@@ -907,7 +908,26 @@ def test_quiet_wish_requires_avoid_main_roads() -> None:
     menu = TextAnswer(message="Welche Variante möchtest Du: 1) möglichst ruhig, 2) ab Deiner Adresse?")
     with pytest.raises(ModelRetry, match="final_plan"):
         check_quiet_wish(quiet_context(wish, quiet), menu)
-    check_quiet_wish(quiet_context(wish, normal), menu)
+    # Abenteuer 225: Wunsch in dieser Nachricht, nur normal geroutet, dann Menü → neu routen
+    with pytest.raises(ModelRetry, match="avoid_main_roads"):
+        check_quiet_wish(quiet_context(wish, normal), menu)
+    # Text zu einer späteren Frage ohne Wunsch in dieser Nachricht bleibt erlaubt
+    check_quiet_wish(quiet_context([*wish, "Wie wird das Wetter?"], normal), menu)
+
+
+def test_quiet_route_from_disabled_time_does_not_count() -> None:
+    """Abenteuer 225: Route mit avoid_main_roads, aber berechnet, als die Funktion abgeschaltet war."""
+    plan = AdventurePlan.model_validate(make_plan() | {"transport": "cycling", "route_ids": ["r-0"]})
+    wish = ["Mit dem Rad nach Lemwerder", "Gerne auf verkehrsarmen Straßen und Wegen."]
+    ctx = quiet_context(wish, {"transport": "cycling", "waypoints": [], "avoid_main_roads": True})
+    disabled_note = f"{MAIN_ROADS_DISABLED} (Kartendienst unzuverlässig): normal geroutet."
+    ctx.messages[-1].parts[0].content["note"] = disabled_note
+    assert quiet_route_ids(ctx.messages) == set()
+    with pytest.raises(ModelRetry, match="avoid_main_roads"):
+        check_quiet_wish(ctx, plan)
+    menu = TextAnswer(message="Soll ich bei der Route bleiben oder ruhigere Zwischenorte einbauen?")
+    with pytest.raises(ModelRetry, match="avoid_main_roads"):
+        check_quiet_wish(ctx, menu)
 
 
 def test_quiet_wish_while_disabled_is_stated_in_summary() -> None:
