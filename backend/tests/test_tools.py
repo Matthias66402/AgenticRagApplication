@@ -72,6 +72,8 @@ async def ctx():
 @pytest.fixture
 def quiet_roads_enabled(ctx) -> None:
     ctx.deps.settings = ctx.deps.settings.model_copy(update={"avoid_main_roads_enabled": True})
+    # Ohne Wunsch des Nutzers ignoriert plan_route avoid_main_roads
+    ctx.messages = [ModelRequest(parts=[UserPromptPart(content="Bitte möglichst ohne Hauptstraßen")])]
 
 
 @respx.mock
@@ -180,6 +182,77 @@ async def test_route_with_ors(ctx) -> None:
     # Geometrie landet in den Deps (für die Karte), nicht im LLM-Ergebnis
     assert ctx.deps.routes[result["route_id"]] == [[47.0, 11.0, 700.0], [47.1, 11.1, 900.0]]
     assert "geometry" not in result
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Tageswanderung morgen rund um den Tegernsee ab 9:00Uhr", True),
+        ("Radtour rund ums Steinhuder Meer", True),
+        ("Ich möchte den Chiemsee umrunden", True),
+        ("Umrundung des Ammersees", True),
+        ("Wanderung um den Schliersee herum", True),
+        ("einmal um die Insel", True),
+        ("Start rund um 9 Uhr, Wanderung zum Tegernsee", False),
+        ("Wanderung von Gmund nach Tegernsee, gern mit dem Schiff zurück", False),
+    ],
+)
+def test_wants_circumnavigation(text: str, expected: bool) -> None:
+    ctx = SimpleNamespace(messages=[ModelRequest(parts=[UserPromptPart(content=text)])])
+    assert routing.wants_circumnavigation(ctx) is expected
+
+
+@respx.mock
+async def test_circumnavigation_routes_without_ferries(ctx) -> None:
+    """Abenteuer 234: "rund um den Tegernsee" ging per Fähre quer über den See; Fähren sind sonst erlaubt."""
+    ors = respx.post(ORS_URL.format(profile="foot-hiking")).respond(json=ORS_OK)
+    waypoints = [START, END]
+    await plan_route(ctx, waypoints, TransportMode.hiking)
+    assert "options" not in json.loads(ors.calls[-1].request.content)
+
+    ctx.messages = [ModelRequest(parts=[UserPromptPart(content="Tageswanderung rund um den Tegernsee")])]
+    result = await plan_route(ctx, waypoints, TransportMode.hiking)
+    assert json.loads(ors.calls[-1].request.content)["options"] == {"avoid_features": ["ferries"]}
+    assert "ohne Fähren" in result["note"]
+
+    ors.mock(side_effect=httpx.ReadTimeout("langsam"))
+    brouter = respx.get(BROUTER_URL).respond(json=BROUTER_OK)
+    await plan_route(ctx, waypoints, TransportMode.hiking)
+    assert brouter.calls[-1].request.url.params["profile:allow_ferries"] == "0"
+
+
+def test_order_around_sorts_loop_waypoints() -> None:
+    """Abenteuer 237: Tegernsee → Gmund (Nord) → Rottach-Egern (Süd) → Bad Wiessee (West) → Tegernsee lief im
+    Zickzack; im Kreis sortiert geht es über Gmund, Bad Wiessee und Rottach-Egern zurück."""
+    tegernsee = Coordinate(lat=47.709919, lon=11.754334)
+    gmund, rottach, wiessee = (
+        Coordinate(lat=47.750822, lon=11.738955), Coordinate(lat=47.69096, lon=11.770711),
+        Coordinate(lat=47.712811, lon=11.725486),
+    )  # fmt: skip
+    assert routing.order_around([tegernsee, gmund, rottach, wiessee, tegernsee]) == [0, 2, 1]
+    # Richtung folgt dem ersten Zwischenort: über Rottach-Egern zuerst im Uhrzeigersinn
+    assert routing.order_around([tegernsee, rottach, gmund, wiessee, tegernsee]) == [0, 2, 1]
+    assert routing.order_around([tegernsee, gmund, wiessee, rottach, tegernsee]) == [0, 1, 2]
+    assert routing.order_around([tegernsee, gmund, tegernsee]) is None  # nur ein Zwischenort
+    assert routing.order_around([tegernsee, gmund, rottach, wiessee]) is None  # keine Rundtour
+
+
+@respx.mock
+async def test_circumnavigation_reorders_waypoints(ctx) -> None:
+    ors = respx.post(ORS_URL.format(profile="foot-hiking")).respond(json=ORS_OK)
+    tegernsee = Coordinate(lat=47.709919, lon=11.754334)
+    zigzag = [
+        tegernsee, Coordinate(lat=47.750822, lon=11.738955), Coordinate(lat=47.69096, lon=11.770711),
+        Coordinate(lat=47.712811, lon=11.725486), tegernsee,
+    ]  # fmt: skip
+    result = await plan_route(ctx, zigzag, TransportMode.hiking)
+    assert "waypoint_order" not in result  # ohne Umrundungswunsch bleibt die Reihenfolge des Modells
+
+    ctx.messages = [ModelRequest(parts=[UserPromptPart(content="Wanderung rund um den Tegernsee")])]
+    result = await plan_route(ctx, zigzag, TransportMode.hiking)
+    assert result["waypoint_order"] == [1, 3, 2]
+    sent = json.loads(ors.calls[-1].request.content)["coordinates"]
+    assert [c[0] for c in sent] == [11.754334, 11.738955, 11.725486, 11.770711, 11.754334]
 
 
 ORS_OK = {
@@ -355,6 +428,19 @@ async def test_avoid_main_roads_switched_off(ctx) -> None:
     assert not overpass.called and "main_roads" not in result
     assert result["source"].startswith("OpenRouteService")
     assert "derzeit abgeschaltet" in result["note"]
+
+
+@respx.mock
+@pytest.mark.usefixtures("quiet_roads_enabled")
+async def test_avoid_main_roads_ignored_without_wish(ctx) -> None:
+    """Abenteuer 237: ungefragt gesetzt, die Ausweichroute um den Tegernsee ging 38 km über die Berge."""
+    ctx.messages = [ModelRequest(parts=[UserPromptPart(content="Tageswanderung rund um den Tegernsee")])]
+    overpass = respx.post(url__startswith="https://overpass").respond(json=MAIN_ROAD)
+    respx.post(ORS_URL.format(profile="foot-hiking")).respond(json=ORS_OK)
+    result = await plan_route(ctx, [START, END], TransportMode.hiking, avoid_main_roads=True)
+    assert not overpass.called and "main_roads" not in result
+    assert result["source"].startswith("OpenRouteService")
+    assert "avoid_main_roads ignoriert" in result["note"]
 
 
 def ors_track(*points: tuple[float, float], km: float) -> dict[str, Any]:

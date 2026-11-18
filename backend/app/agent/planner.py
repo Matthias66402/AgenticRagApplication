@@ -43,10 +43,12 @@ from app.agent.tools.research import research_knowledge
 from app.agent.tools.routing import (
     LOOP_MAX_DOUBLED_SHARE,
     MAIN_ROADS_DISABLED,
+    QUIET_WORDS,
     doubled_km,
     estimate_hiking_time,
     is_loop,
     plan_route,
+    wants_circumnavigation,
 )
 from app.agent.tools.sun import sun_times
 from app.agent.tools.transit import find_train_connections
@@ -70,12 +72,6 @@ PUBLIC_TRANSPORT_WORDS = re.compile(
 ROUTE_WORDS = re.compile(
     r"(?<!straßen )(?<!straße )\b(entlang|längs)\b(?![^.!?]{0,40}stra(ß|ss)e)"
     r"|(radweg|radroute|radfernweg|wanderweg|höhenweg|steig|pfad)\b",
-    re.IGNORECASE,
-)
-# Wunsch nach ruhigen Wegen → plan_route mit avoid_main_roads (check_quiet_wish)
-QUIET_WORDS = re.compile(
-    r"(haupt|bundes|land|kreis)stra(ß|ss)e|nebenstra(ß|ss)e|verkehrsarm|wenig(er)? verkehr|ohne verkehr|befahrene"
-    r"|ruhige(n|re|ren)? (wege|straßen|strecke|route|nebenwege)",
     re.IGNORECASE,
 )
 QUIET_WISH_HINT = "Der Nutzer möchte Hauptstraßen meiden"
@@ -246,6 +242,9 @@ selben Schritt gemeinsam auf statt nacheinander, z. B. `geocode` für alle Orte 
    Rundtour (Start = Ziel): Wähle Zwischenorte, die zusammen eine Schleife bilden (z. B. hin über einen Ort im
    Westen, zurück über einen im Norden), nicht hintereinander auf einer Linie: Sonst führt der Rückweg über
    dieselbe Strecke. `round_trip.doubled_km` zeigt, wie viel doppelt gefahren wird; folge dem Hinweis dazu.
+   "Rund um X", "X umrunden" bzw. "Umrundung" heißt: Die Tour umrundet X vollständig (z. B. einen See am Ufer
+   entlang), ohne X zu queren. Verteile die Zwischenorte rundherum (bei einem See auf alle Ufer, auch Nord- und
+   Südende), nicht nur auf eine Seite; `plan_route` routet dann ohne Fähren.
 3. Mehrtägig: `find_accommodation` nahe den Etappenenden mit der gewünschten Übernachtungsart (Ausweichwünsche wie
    "sonst Camping, sonst Hotel" als `fallback_types`, alle Etappenenden im selben Schritt). Findet sich an einem
    Etappenende nichts, verschiebe es (benachbarte Checkpoints bzw. Orte an der Strecke, Tagesdistanz beachten) und
@@ -845,6 +844,26 @@ def check_round_trip(ctx: RunContext[AgentDeps], output: AdventurePlan) -> None:
         )
 
 
+def check_circumnavigation_question(ctx: RunContext[AgentDeps], output: ClarificationQuestion) -> None:
+    """Umrundung gewünscht, letzte Route läuft großteils doppelt: neu routen statt den Nutzer wählen zu lassen.
+
+    Abenteuer 237: Nach "rund um den Tegernsee" fragte gpt-5-mini mit vier Optionen (früher starten, kürzen, im
+    Dunkeln gehen, andere Schleife), statt die Zickzack-Route mit 60 % doppelter Strecke zu korrigieren; erst nach
+    "ohne Hin- und Rückstrecken" kam die ufernahe Runde. check_round_trip greift nur bei einem Plan.
+    """
+    if not wants_circumnavigation(ctx) or output_rejected(ctx, "ask_user", ROUND_TRIP_HINT):
+        return
+    results = [r for r in route_results(ctx) if r.get("distance_km")]
+    loop = results[-1].get("round_trip") if results else None
+    if loop and loop.get("doubled_pct", 0) >= 100 * LOOP_MAX_DOUBLED_SHARE:
+        raise ModelRetry(
+            f"{ROUND_TRIP_HINT} ({loop['doubled_pct']} %), obwohl der Nutzer eine Umrundung wünscht. Frag nicht "
+            "danach, sondern route neu: Zwischenorte rundherum am Ufer bzw. um das Ziel verteilt (z. B. je einen an "
+            "jeder Seite), rufe `plan_route` auf und gib den Plan aus. Eine Rückfrage zu Startzeit oder Länge erst, "
+            "wenn die Umrundung ohne doppelte Abschnitte berechnet ist."
+        )
+
+
 def check_blocked_sections(ctx: RunContext[AgentDeps], output: AdventurePlan) -> AdventurePlan:
     """Umfährt die Route einen laut Kartendaten gesperrten Abschnitt des Fernwegs, muss die Zusammenfassung das sagen;
     zusätzlich setzt das System einen festen Sicherheitshinweis. Trotz deutlicher Anweisung im Tool-Ergebnis schrieb
@@ -1065,6 +1084,7 @@ def build_agent() -> Agent[AgentDeps, PlannerOutput]:
         if isinstance(output, ClarificationQuestion):
             check_duration_question(ctx, output)
             check_wild_camping_question(ctx, output)
+            check_circumnavigation_question(ctx, output)
         if isinstance(output, TextAnswer):
             check_answer_complete(output)
             check_no_plan_evasion(ctx)

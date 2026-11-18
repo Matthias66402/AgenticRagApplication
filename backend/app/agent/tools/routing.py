@@ -322,6 +322,8 @@ async def _route_ors(ctx: RunContext[AgentDeps], profile: str, waypoints: list[C
         "elevation": True,
         "instructions": True,  # nötig, damit ORS `segments` (Werte je Teilstück = je Etappe) mitliefert
     }
+    if wants_circumnavigation(ctx):
+        body["options"] = {"avoid_features": ["ferries"]}
     for attempt in range(1, ORS_ATTEMPTS_PER_PROFILE + 1):
         try:
             response = await ctx.deps.http.post(
@@ -361,6 +363,8 @@ async def _route_brouter(
     }
     if polygons:
         params["polygons"] = polygons  # gewichtete Sperrflächen (Kosten je Meter darin)
+    if wants_circumnavigation(ctx):
+        params["profile:allow_ferries"] = "0"  # Profile ohne diese Variable (trekking, car-fast) ignorieren sie
     response = await ctx.deps.http.get(
         BROUTER_URL,
         params=params,
@@ -393,15 +397,70 @@ ROUTE_NAMED = re.compile(
 )
 
 
-def user_named_route(ctx: RunContext[AgentDeps]) -> bool:
-    """Hat der Nutzer in einer seiner Nachrichten ausdrücklich einen Fernweg genannt?"""
+# "Rund um den Tegernsee", "rund ums Steinhuder Meer", "den Chiemsee umrunden", "Umrundung", "um den See herum",
+# "einmal um die Insel": Die Tour soll das Ziel umrunden. Nicht "rund um 9 Uhr" (= ungefähr).
+CIRCUMNAVIGATION = re.compile(
+    r"\brund\s+um(s\b|\s+(?!\d))|\bumrund|\bum\s+(den|die|das)\s+[^.!?,]{1,40}?\s+herum\b"
+    r"|\beinmal\s+um(s\b|\s+(den|die|das)\b)",
+    re.IGNORECASE,
+)
+
+
+# Wunsch nach ruhigen Wegen → plan_route mit avoid_main_roads (planner.check_quiet_wish). Ohne ihn ignoriert
+# plan_route den Parameter (Abenteuer 237).
+QUIET_WORDS = re.compile(
+    r"(haupt|bundes|land|kreis)stra(ß|ss)e|nebenstra(ß|ss)e|verkehrsarm|wenig(er)? verkehr|ohne verkehr|befahrene"
+    r"|ruhige(n|re|ren)? (wege|straßen|strecke|route|nebenwege)",
+    re.IGNORECASE,
+)
+
+
+def _user_says(ctx: RunContext[AgentDeps], pattern: re.Pattern[str]) -> bool:
     return any(
-        ROUTE_NAMED.search(part.content)
+        pattern.search(part.content)
         for message in getattr(ctx, "messages", None) or []
         if isinstance(message, ModelRequest)
         for part in message.parts
         if isinstance(part, UserPromptPart) and isinstance(part.content, str)
     )
+
+
+def user_named_route(ctx: RunContext[AgentDeps]) -> bool:
+    """Hat der Nutzer in einer seiner Nachrichten ausdrücklich einen Fernweg genannt?"""
+    return _user_says(ctx, ROUTE_NAMED)
+
+
+def wants_circumnavigation(ctx: RunContext[AgentDeps]) -> bool:
+    """Soll die Tour etwas umrunden ("rund um den Tegernsee")? Dann ohne Fähren routen.
+
+    Abenteuer 234: "Tageswanderung rund um den Tegernsee" über Bad Wiessee und Rottach-Egern führte ORS foot-hiking
+    über drei Linien der Tegernsee-Schifffahrt quer über den See (10,4 statt 18,4 km). Fähren sind sonst erlaubt.
+    """
+    return _user_says(ctx, CIRCUMNAVIGATION)
+
+
+def order_around(waypoints: list[Coordinate]) -> list[int] | None:
+    """Reihenfolge der Zwischenorte einer Rundtour im Kreis um ihren Schwerpunkt (Indizes in waypoints[1:-1]).
+
+    Abenteuer 237: "rund um den Tegernsee" ab Tegernsee über Gmund (Nord), Rottach-Egern (Süd), Bad Wiessee (West)
+    lief im Zickzack am Ostufer hin und zurück (28,7 km, 60 % doppelt). Die Richtung folgt dem ersten Zwischenort
+    des Modells. None, wenn es keine Rundtour mit mindestens zwei Zwischenorten ist.
+    """
+    start, end, inner = waypoints[0], waypoints[-1], waypoints[1:-1]
+    if len(inner) < 2 or haversine_km(start.lat, start.lon, end.lat, end.lon) > LOOP_END_KM:
+        return None
+    ring = waypoints[:-1]
+    lat0 = sum(w.lat for w in ring) / len(ring)
+    lon0 = sum(w.lon for w in ring) / len(ring)
+    scale = math.cos(math.radians(lat0))
+
+    def angle(w: Coordinate) -> float:
+        return math.atan2(w.lat - lat0, (w.lon - lon0) * scale)
+
+    orders = []
+    for sign in (1, -1):  # gegen bzw. im Uhrzeigersinn ab dem Start
+        orders.append(sorted(range(len(inner)), key=lambda i: (sign * (angle(inner[i]) - angle(start))) % math.tau))
+    return min(orders, key=lambda order: order.index(0))
 
 
 async def _route_chain(
@@ -621,6 +680,13 @@ async def plan_route(
         return tool_error("Mindestens Start und Ziel als Wegpunkte angeben.")
     if len(waypoints) > 25:
         return tool_error("Maximal 25 Wegpunkte pro Anfrage.")
+    circumnavigation = wants_circumnavigation(ctx)
+    waypoint_order = order_around(waypoints) if circumnavigation and not route_name else None
+    if waypoint_order == sorted(waypoint_order or []):
+        waypoint_order = None
+    if waypoint_order:
+        inner = waypoints[1:-1]
+        waypoints = [waypoints[0], *(inner[i] for i in waypoint_order), waypoints[-1]]
 
     chain = ROUTING_CHAIN.get(transport)
     if chain is None:
@@ -641,6 +707,13 @@ async def plan_route(
             "an bzw. neben Hauptstraßen sind möglich. Sag dem Nutzer klar, dass die Funktion abgeschaltet ist; schreib "
             "nicht, Du hättest verkehrsarme Wege versucht oder bevorzugt, und nenne keine Parameternamen. Ein "
             "erneuter Aufruf ändert daran nichts."
+        )
+    elif avoid_main_roads and not _user_says(ctx, QUIET_WORDS):
+        # Abenteuer 237: gpt-5-mini setzte es bei "rund um den Tegernsee" ungefragt; die Ausweichroute mied die
+        # B 307 am Ufer und ging 38 km mit 1100 Hm über die Berge
+        notes.append(
+            "avoid_main_roads ignoriert, weil der Nutzer keine ruhigen Wege bzw. wenig Hauptstraßen gewünscht hat: "
+            "normal geroutet. Setze es nur auf ausdrücklichen Wunsch und erwähne es nicht im Plan."
         )
     elif avoid_main_roads and transport not in ROUTE_TYPES:
         notes.append("avoid_main_roads gilt nur für Rad, MTB und Wandern; normal geroutet.")
@@ -773,6 +846,18 @@ async def plan_route(
             for s in route.segments
         ],
     }
+    if circumnavigation:
+        notes.append(
+            "Umrundung gewünscht: ohne Fähren geroutet. Wähle Zwischenorte rundherum (bei einem See an allen Ufern), "
+            "damit die Route das Ziel umschließt."
+        )
+    if waypoint_order:
+        # 1-basiert wie die Zählung der Zwischenorte im Hinweis; segments folgen der neuen Reihenfolge
+        result["waypoint_order"] = [i + 1 for i in waypoint_order]
+        notes.append(
+            "Zwischenorte für die Umrundung im Kreis sortiert (waypoint_order: übergebene Zwischenorte in "
+            "gefahrener Reihenfolge); segments und Etappen folgen dieser Reihenfolge."
+        )
     if transport == TransportMode.hiking:
         # Gehzeit nach DAV-Formel statt der Router-Dauer (die Höhenmeter kaum berücksichtigt); so braucht der Agent
         # kein estimate_hiking_time je Etappe

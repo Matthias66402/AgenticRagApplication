@@ -33,6 +33,7 @@ from app.agent.planner import (
     QUIET_WORDS,
     ROUTE_WORDS,
     check_blocked_sections,
+    check_circumnavigation_question,
     check_duplicate_routes,
     check_duration_question,
     check_no_plan_evasion,
@@ -881,6 +882,21 @@ def quiet_context(messages: list[str], *calls: dict[str, Any]) -> SimpleNamespac
         )]))  # fmt: skip
     settings = get_settings().model_copy(update={"avoid_main_roads_enabled": True})
     return SimpleNamespace(messages=history, deps=SimpleNamespace(settings=settings))
+
+
+def test_circumnavigation_question_goes_back_while_route_doubles() -> None:
+    """Abenteuer 237: Statt die Zickzack-Umrundung (60 % doppelt) neu zu routen, kam ein Menü mit vier Optionen."""
+    question = ClarificationQuestion(question="A) Früher starten, B) kürzen, C) andere Schleife?")
+    wish = ["Tages-Wanderung rund um den Tegernsee, Start und Ende ist Tegernsee (Ort)"]
+    ctx = quiet_context(wish, {"transport": "hiking", "waypoints": []})
+    ctx.messages[-1].parts[0].content |= {"round_trip": {"doubled_km": 17.1, "doubled_pct": 60}}
+    with pytest.raises(ModelRetry, match="Umrundung"):
+        check_circumnavigation_question(ctx, question)
+    ctx.messages[-1].parts[0].content["round_trip"]["doubled_pct"] = 2
+    check_circumnavigation_question(ctx, question)  # Runde passt: Rückfrage z. B. zur Startzeit ist in Ordnung
+    ctx.messages[0].parts[0].content = "Tageswanderung von Gmund nach Tegernsee"
+    ctx.messages[-1].parts[0].content["round_trip"]["doubled_pct"] = 60
+    check_circumnavigation_question(ctx, question)
 
 
 def test_quiet_wish_requires_avoid_main_roads() -> None:
