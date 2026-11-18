@@ -16,6 +16,7 @@ from pydantic_ai import ModelRequest, RunContext, UserPromptPart
 from app.agent.deps import AgentDeps
 from app.agent.plan_schema import TransportMode
 from app.agent.tools import quiet_roads
+from app.agent.tools.around import MAX_STOP_KM, find_outline, merge_segments, plan_around
 from app.agent.tools.common import haversine_km, http_error_message, tool_error
 from app.agent.tools.named_route import ROUTE_TYPES, Guide, RouteGraph, guide, load_route_graph, merge_graphs
 
@@ -324,6 +325,8 @@ async def _route_ors(ctx: RunContext[AgentDeps], profile: str, waypoints: list[C
     }
     if wants_circumnavigation(ctx):
         body["options"] = {"avoid_features": ["ferries"]}
+        # Punkte am Umriss liegen neben dem Ufer, nicht unbedingt auf einem Weg (ORS fängt sonst nur 350 m)
+        body["radiuses"] = [-1] * len(waypoints)
     for attempt in range(1, ORS_ATTEMPTS_PER_PROFILE + 1):
         try:
             response = await ctx.deps.http.post(
@@ -437,6 +440,29 @@ def wants_circumnavigation(ctx: RunContext[AgentDeps]) -> bool:
     über drei Linien der Tegernsee-Schifffahrt quer über den See (10,4 statt 18,4 km). Fähren sind sonst erlaubt.
     """
     return _user_says(ctx, CIRCUMNAVIGATION)
+
+
+# Name des umrundeten Ziels, falls das Modell `around` nicht angibt: großgeschriebene Wörter nach "rund um (den)",
+# vor "umrunden" bzw. "herum", nach "Umrundung des"
+_NAME = r"([A-ZÄÖÜ][\w-]*(?:\s+[A-ZÄÖÜ][\w-]*)*)"
+CIRCUMNAVIGATION_TARGET = re.compile(
+    rf"\b[Rr]und\s+ums?\s+(?:(?:den|die|das)\s+)?{_NAME}"
+    rf"|\b(?:den|die|das)\s+{_NAME}\s+(?:zu\s+)?umrund"
+    rf"|\bum\s+(?:den|die|das)\s+{_NAME}\s+herum"
+    rf"|\bUmrundung\s+(?:des|der|vom)\s+{_NAME}"
+)
+
+
+def circumnavigation_target(ctx: RunContext[AgentDeps]) -> str | None:
+    """Zuletzt genanntes Ziel einer Umrundung ("rund um den Tegernsee" → "Tegernsee") oder None."""
+    found = None
+    for message in getattr(ctx, "messages", None) or []:
+        if isinstance(message, ModelRequest):
+            for part in message.parts:
+                if isinstance(part, UserPromptPart) and isinstance(part.content, str):
+                    for match in CIRCUMNAVIGATION_TARGET.finditer(part.content):
+                        found = next(group for group in match.groups() if group)
+    return found
 
 
 def order_around(waypoints: list[Coordinate]) -> list[int] | None:
@@ -649,6 +675,7 @@ async def plan_route(
     transport: TransportMode,
     route_name: str | None = None,
     avoid_main_roads: bool = False,
+    around: str | None = None,
 ) -> dict[str, Any]:
     """Berechnet eine Route über die angegebenen Wegpunkte (OpenRouteService, Ersatz: BRouter).
 
@@ -666,6 +693,10 @@ async def plan_route(
         avoid_main_roads: True, wenn der Nutzer ruhige Wege bzw. möglichst wenig Hauptstraßen oder Verkehr wünscht
             (Rad, MTB, Wandern): meidet auch Radwege direkt neben Bundes-, Landes- und Kreisstraßen, auch mit Umweg
             (bis ~40 %). Bei jedem `plan_route` dieser Tour mitgeben. Nicht zusammen mit route_name.
+        around: Was die Rundtour umrundet ("rund um den Tegernsee" → "Tegernsee", auch Inseln, Orte, Wälder).
+            Start = Ziel übergeben, Zwischenorte nur, wenn der Nutzer sie nennt bzw. als Etappenorte: Das Tool legt
+            die Punkte selbst gleichmäßig an den Umriss aus OpenStreetMap (ufernah, alle Seiten, richtige
+            Reihenfolge), Zwischenorte weit abseits fallen weg. Nicht zusammen mit route_name.
 
     Returns:
         route_id (für AdventurePlan.route_ids), distance_km, duration_hours (beim Wandern Gehzeit nach DAV-Formel),
@@ -674,20 +705,13 @@ async def plan_route(
         checkpoints: Punkte entlang der Route mit Kilometerstand für die Wahl der Etappenorte, blocked_sections:
         Abschnitte, auf denen der Fernweg laut Kartendaten nicht befahrbar ist und die Route ihn umfährt);
         mit avoid_main_roads zusätzlich main_roads (km auf bzw. neben Hauptstraßen vorher/nachher, größte Abschnitte);
-        bei Rundtouren (Start = Ziel, mit Zwischenorten) round_trip (km bzw. % hin und zurück auf derselben Strecke).
+        bei Rundtouren (Start = Ziel, mit Zwischenorten) round_trip (km bzw. % hin und zurück auf derselben Strecke);
+        mit around (bzw. erkannter Umrundung) around (Umriss, Länge, Zahl der Punkte, weggelassene Zwischenorte).
     """
     if len(waypoints) < 2:
         return tool_error("Mindestens Start und Ziel als Wegpunkte angeben.")
     if len(waypoints) > 25:
         return tool_error("Maximal 25 Wegpunkte pro Anfrage.")
-    circumnavigation = wants_circumnavigation(ctx)
-    waypoint_order = order_around(waypoints) if circumnavigation and not route_name else None
-    if waypoint_order == sorted(waypoint_order or []):
-        waypoint_order = None
-    if waypoint_order:
-        inner = waypoints[1:-1]
-        waypoints = [waypoints[0], *(inner[i] for i in waypoint_order), waypoints[-1]]
-
     chain = ROUTING_CHAIN.get(transport)
     if chain is None:
         return _estimate(waypoints, transport, f"Für '{transport.value}' gibt es kein Straßen-/Wegerouting.")
@@ -701,6 +725,51 @@ async def plan_route(
     named_route: dict[str, Any] | None = None
     direct: tuple[RouteData | None, str, list[str]] | None = None
     main_roads: dict[str, Any] | None = None
+    stops = waypoints  # Wegpunkte des Modells; segments und lowest_m beziehen sich darauf
+    circumnavigation = wants_circumnavigation(ctx)
+    around_info: dict[str, Any] | None = None
+    stop_indices: list[int] | None = None
+    target = around or (circumnavigation_target(ctx) if circumnavigation else None)
+    is_round = haversine_km(waypoints[0].lat, waypoints[0].lon, waypoints[-1].lat, waypoints[-1].lon) <= LOOP_END_KM
+    if target and is_round and not route_name:
+        circumnavigation = True
+        try:
+            outline = await find_outline(ctx, target, (waypoints[0].lat, waypoints[0].lon))
+        except httpx.HTTPError as exc:
+            outline = None
+            notes.append(f"Umriss von „{target}“ nicht abrufbar ({http_error_message('Nominatim', exc)}).")
+        if outline is None:
+            notes.append(f"Kein Umriss für „{target}“ nahe dem Start gefunden; Zwischenorte des Modells verwendet.")
+        else:
+            planned = plan_around(
+                outline, (waypoints[0].lat, waypoints[0].lon), (waypoints[-1].lat, waypoints[-1].lon),
+                [(w.lat, w.lon) for w in waypoints[1:-1]], 23,  # mit Start und Ziel höchstens 25 Wegpunkte
+            )  # fmt: skip
+            waypoints = [Coordinate(lat=round(p[0], 6), lon=round(p[1], 6)) for p in planned.waypoints]
+            stops = [waypoints[i] for i in planned.stops]
+            stop_indices = planned.stops
+            around_info = {
+                "outline": outline.name, "kind": outline.kind, "outline_km": round(planned.outline_km, 1),
+                "points": len(waypoints) - len(stops),
+            }  # fmt: skip
+            notes.append(
+                f"Umrundung entlang des Umrisses von „{outline.name}“ ({around_info['points']} Punkte am Rand, "
+                "gleichmäßig verteilt). segments gelten zwischen Deinen Wegpunkten."
+            )
+            if planned.dropped:
+                around_info["dropped_waypoints"] = planned.dropped
+                notes.append(
+                    f"Zwischenort(e) {', '.join(map(str, planned.dropped))} liegen über {MAX_STOP_KM:g} km vom Umriss "
+                    "entfernt und wurden weggelassen; nenne sie nicht im Plan, außer der Nutzer wünscht den Abstecher "
+                    "ausdrücklich (dann ohne around routen)."
+                )
+    waypoint_order = order_around(waypoints) if circumnavigation and not route_name and not around_info else None
+    if waypoint_order == sorted(waypoint_order or []):
+        waypoint_order = None
+    if waypoint_order:
+        inner = waypoints[1:-1]
+        waypoints = [waypoints[0], *(inner[i] for i in waypoint_order), waypoints[-1]]
+        stops = waypoints
     if avoid_main_roads and not ctx.deps.settings.avoid_main_roads_enabled:
         notes.append(
             f"{MAIN_ROADS_DISABLED} (Kartendienst unzuverlässig): normal geroutet, Abschnitte "
@@ -824,6 +893,8 @@ async def plan_route(
         estimate["note"] += " " + ESTIMATE_ADVICE
         return estimate
 
+    if stop_indices and len(route.segments) == len(waypoints) - 1:
+        route.segments = merge_segments(route.segments, stop_indices)
     route_id = f"r-{uuid.uuid4().hex[:8]}"
     ctx.deps.routes[route_id] = simplify_track(
         [[round(p[0], 6), round(p[1], 6), *[round(e, 1) for e in p[2:3]]] for p in route.geometry]
@@ -846,11 +917,14 @@ async def plan_route(
             for s in route.segments
         ],
     }
+    if around_info:
+        result["around"] = around_info
     if circumnavigation:
         notes.append(
-            "Umrundung gewünscht: ohne Fähren geroutet. Wähle Zwischenorte rundherum (bei einem See an allen Ufern), "
-            "damit die Route das Ziel umschließt."
-        )
+            "Umrundung gewünscht: ohne Fähren geroutet."
+            + ("" if around_info else " Wähle Zwischenorte rundherum (bei einem See an allen Ufern), damit die Route "
+               "das Ziel umschließt, bzw. gib around an.")
+        )  # fmt: skip
     if waypoint_order:
         # 1-basiert wie die Zählung der Zwischenorte im Hinweis; segments folgen der neuen Reihenfolge
         result["waypoint_order"] = [i + 1 for i in waypoint_order]
@@ -864,10 +938,8 @@ async def plan_route(
         for part in (result, *result["segments"]):
             part["duration_hours"] = walking_hours(part["distance_km"], part["ascent_m"], part["descent_m"])
         notes.append("duration_hours: reine Gehzeit nach DAV-Formel ohne Pausen (mit Pausen etwa 20-30 % mehr).")
-    if transport in (TransportMode.hiking, TransportMode.mtb) and len(result["segments"]) == len(waypoints) - 1:
-        for segment, lowest in zip(
-            result["segments"], lowest_points(ctx.deps.routes[route_id], waypoints), strict=False
-        ):
+    if transport in (TransportMode.hiking, TransportMode.mtb) and len(result["segments"]) == len(stops) - 1:
+        for segment, lowest in zip(result["segments"], lowest_points(ctx.deps.routes[route_id], stops), strict=False):
             if lowest is not None:
                 segment["lowest_m"] = round(lowest)
     if named_route:

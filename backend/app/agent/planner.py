@@ -243,8 +243,9 @@ selben Schritt gemeinsam auf statt nacheinander, z. B. `geocode` für alle Orte 
    Westen, zurück über einen im Norden), nicht hintereinander auf einer Linie: Sonst führt der Rückweg über
    dieselbe Strecke. `round_trip.doubled_km` zeigt, wie viel doppelt gefahren wird; folge dem Hinweis dazu.
    "Rund um X", "X umrunden" bzw. "Umrundung" heißt: Die Tour umrundet X vollständig (z. B. einen See am Ufer
-   entlang), ohne X zu queren. Verteile die Zwischenorte rundherum (bei einem See auf alle Ufer, auch Nord- und
-   Südende), nicht nur auf eine Seite; `plan_route` routet dann ohne Fähren.
+   entlang), ohne X zu queren. Rufe `plan_route` mit `around` = X und Start = Ziel auf, ohne selbst Zwischenorte zu
+   raten (nur vom Nutzer genannte bzw. Etappenorte): Das Tool legt die Punkte an den Umriss und routet ohne Fähren.
+   Ohne Umriss (Hinweis im Ergebnis) verteile die Zwischenorte rundherum, bei einem See auf alle Ufer.
 3. Mehrtägig: `find_accommodation` nahe den Etappenenden mit der gewünschten Übernachtungsart (Ausweichwünsche wie
    "sonst Camping, sonst Hotel" als `fallback_types`, alle Etappenenden im selben Schritt). Findet sich an einem
    Etappenende nichts, verschiebe es (benachbarte Checkpoints bzw. Orte an der Strecke, Tagesdistanz beachten) und
@@ -858,8 +859,8 @@ def check_circumnavigation_question(ctx: RunContext[AgentDeps], output: Clarific
     if loop and loop.get("doubled_pct", 0) >= 100 * LOOP_MAX_DOUBLED_SHARE:
         raise ModelRetry(
             f"{ROUND_TRIP_HINT} ({loop['doubled_pct']} %), obwohl der Nutzer eine Umrundung wünscht. Frag nicht "
-            "danach, sondern route neu: Zwischenorte rundherum am Ufer bzw. um das Ziel verteilt (z. B. je einen an "
-            "jeder Seite), rufe `plan_route` auf und gib den Plan aus. Eine Rückfrage zu Startzeit oder Länge erst, "
+            "danach, sondern route neu: `plan_route` mit `around` (Name des umrundeten Ziels) und Start = Ziel, "
+            "dann gib den Plan aus. Eine Rückfrage zu Startzeit oder Länge erst, "
             "wenn die Umrundung ohne doppelte Abschnitte berechnet ist."
         )
 

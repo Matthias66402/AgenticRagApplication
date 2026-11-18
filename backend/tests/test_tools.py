@@ -11,7 +11,7 @@ from pydantic_ai import ModelRequest, UserPromptPart
 
 from app.agent.deps import AgentDeps
 from app.agent.plan_schema import AccommodationType, TransportMode
-from app.agent.tools import accommodation, named_route, quiet_roads, routing
+from app.agent.tools import accommodation, around, named_route, quiet_roads, routing
 from app.agent.tools import geocode as geocode_module
 from app.agent.tools.accommodation import find_accommodation
 from app.agent.tools.common import haversine_km
@@ -248,11 +248,99 @@ async def test_circumnavigation_reorders_waypoints(ctx) -> None:
     result = await plan_route(ctx, zigzag, TransportMode.hiking)
     assert "waypoint_order" not in result  # ohne Umrundungswunsch bleibt die Reihenfolge des Modells
 
+    # Ohne Umriss aus Nominatim: Zwischenorte des Modells im Kreis sortiert
+    respx.get(geocode_module.NOMINATIM_URL).respond(json=[])
     ctx.messages = [ModelRequest(parts=[UserPromptPart(content="Wanderung rund um den Tegernsee")])]
     result = await plan_route(ctx, zigzag, TransportMode.hiking)
-    assert result["waypoint_order"] == [1, 3, 2]
+    assert result["waypoint_order"] == [1, 3, 2] and "Kein Umriss für „Tegernsee“" in result["note"]
     sent = json.loads(ors.calls[-1].request.content)["coordinates"]
     assert [c[0] for c in sent] == [11.754334, 11.738955, 11.725486, 11.770711, 11.754334]
+
+
+# Quadratischer "See" von etwa 2,2 × 1,5 km (lat 47.00–47.02, lon 11.00–11.02), gegen den Uhrzeigersinn
+LAKE_RING = [(47.00, 11.00), (47.00, 11.02), (47.02, 11.02), (47.02, 11.00), (47.00, 11.00)]
+LAKE_START = (46.999, 11.01)  # am Südufer
+
+
+def _inside_lake(point: tuple[float, float]) -> bool:
+    return 47.00 < point[0] < 47.02 and 11.00 < point[1] < 11.02
+
+
+@pytest.mark.parametrize(
+    ("text", "target"),
+    [
+        ("Tages-Wanderung ab 8:00 rund um den Tegernsee, Start und Ende ist Tegernsee (Ort)", "Tegernsee"),
+        ("Radtour rund ums Steinhuder Meer", "Steinhuder Meer"),
+        ("Rund um Fehmarn mit dem Rad", "Fehmarn"),
+        ("Ich möchte den Chiemsee umrunden", "Chiemsee"),
+        ("Wanderung um den Schliersee herum", "Schliersee"),
+        ("Umrundung des Ammersees", "Ammersees"),
+        ("rund um 9 Uhr los", None),
+    ],
+)
+def test_circumnavigation_target(text: str, target: str | None) -> None:
+    ctx = SimpleNamespace(messages=[ModelRequest(parts=[UserPromptPart(content=text)])])
+    assert routing.circumnavigation_target(ctx) == target
+
+
+def test_plan_around_lake_points_on_land_and_far_stops_dropped() -> None:
+    """Abenteuer 239: Kreuth (5 km südlich des Tegernsees) kam als Zwischenort dazu; er fällt weg, die übrigen
+    Punkte liegen gleichmäßig knapp neben dem Ufer an Land."""
+    lake = around.Outline(name="Testsee", kind="natural/water", ring=LAKE_RING, land_side=1)
+    east, far_south = (47.01, 11.0205), (46.96, 11.01)
+    planned = around.plan_around(lake, LAKE_START, LAKE_START, [east, far_south], 25)
+    assert planned.dropped == [2]
+    assert planned.waypoints[0] == planned.waypoints[-1] == LAKE_START
+    assert [planned.waypoints[i] for i in planned.stops] == [LAKE_START, east, LAKE_START]
+    generated = [p for i, p in enumerate(planned.waypoints) if i not in planned.stops]
+    # Kleiner See (7,5 km Umfang): 6 Punkte, die nahe dem Zwischenort im Osten entfallen
+    assert len(generated) >= 4 and not any(_inside_lake(p) for p in generated)
+    # Richtung nach dem ersten Zwischenort: vom Südufer zuerst nach Osten, dann über Nord und West zurück
+    lons = [p[1] for p in planned.waypoints[1 : planned.stops[1]]]
+    assert all(lon > 11.01 for lon in lons)
+    assert planned.outline_km == pytest.approx(7.5, abs=0.1)
+
+    # Insel: Land liegt innen, Punkte also innerhalb des Umrisses
+    island = around.Outline(name="Testinsel", kind="place/island", ring=LAKE_RING, land_side=-1)
+    planned = around.plan_around(island, (47.001, 11.01), (47.001, 11.01), [], 25)
+    assert all(_inside_lake(p) for p in planned.waypoints[1:-1])
+
+
+def test_merge_segments() -> None:
+    parts = [{"distance": 1000, "duration": 600, "ascent": 10, "descent": 5}] * 4
+    assert around.merge_segments(parts, [0, 3, 4]) == [
+        {"distance": 3000, "duration": 1800, "ascent": 30, "descent": 15},
+        {"distance": 1000, "duration": 600, "ascent": 10, "descent": 5},
+    ]
+
+
+@respx.mock
+async def test_circumnavigation_routes_along_outline(ctx) -> None:
+    """Abenteuer 239: Start = Ziel und around genügen; Punkte am Umriss statt geratener Orte, natürliche Objekte vor
+    der gleichnamigen Stadt."""
+    town = {"category": "boundary", "type": "administrative", "display_name": "Teststadt",
+            "geojson": {"type": "Polygon", "coordinates": [[[10.99, 46.99], [11.0, 46.99], [11.0, 47.0], [10.99, 46.99]]]}}  # fmt: skip
+    lake = {"category": "natural", "type": "water", "display_name": "Testsee",
+            "geojson": {"type": "Polygon", "coordinates": [[[lon, lat] for lat, lon in LAKE_RING]]}}  # fmt: skip
+    nominatim = respx.get(geocode_module.NOMINATIM_URL).respond(json=[town, lake])
+
+    def ors_echo(request: httpx.Request) -> httpx.Response:
+        coordinates = json.loads(request.content)["coordinates"]
+        segments = [{"distance": 1000, "duration": 900, "ascent": 5, "descent": 5}] * (len(coordinates) - 1)
+        return httpx.Response(200, json={"features": [{
+            "geometry": {"coordinates": [[*c, 725.0] for c in coordinates]},
+            "properties": {"summary": {"distance": 1000 * len(segments), "duration": 900}, "segments": segments},
+        }]})  # fmt: skip
+
+    ors = respx.post(ORS_URL.format(profile="foot-hiking")).mock(side_effect=ors_echo)
+    ctx.messages = [ModelRequest(parts=[UserPromptPart(content="Wanderung morgen am See")])]
+    start = Coordinate(lat=LAKE_START[0], lon=LAKE_START[1])
+    result = await plan_route(ctx, [start, start], TransportMode.hiking, around="Testsee")
+    assert nominatim.calls[0].request.url.params["polygon_geojson"] == "1"
+    assert result["around"]["outline"] == "Testsee" and result["around"]["points"] >= 5
+    sent = json.loads(ors.calls[-1].request.content)["coordinates"]
+    assert len(sent) == result["around"]["points"] + 2
+    assert len(result["segments"]) == 1 and result["segments"][0]["distance_km"] == len(sent) - 1
 
 
 ORS_OK = {
