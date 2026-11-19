@@ -20,7 +20,7 @@ from pydantic_ai import (
 )  # fmt: skip
 
 from app.agent.deps import AgentDeps
-from app.agent.history import researched_for, weather_results
+from app.agent.history import research_transports, researched_for, weather_results
 from app.agent.models import build_model, model_settings
 from app.agent.plan_schema import (
     MAX_STAGE_KM,
@@ -61,7 +61,9 @@ PlannerOutput = AdventurePlan | TrainTripPlan | ClarificationQuestion | TextAnsw
 TRANSPORT_LABELS = {"hiking": "Wandern", "cycling": "Radtour"}
 # Hinweis auf eine gewünschte Fahrt mit öffentlichen Verkehrsmitteln (nicht in "Fahrbahn", "Fährverbindung" o. Ä.)
 PUBLIC_TRANSPORT_WORDS = re.compile(
-    r"\b(zug|züge[n]?|bahn|bahnhof|s-bahn|bus|busse[n]?|öpnv|nahverkehr|ice|ic|rb|re|regionalzug|regionalbahn)\b",
+    r"\b(zug|züge[n]?|bahn|bahnhof|s-bahn|bus|busse[n]?|öpnv|nahverkehr|ice|ic|rb|re|regionalzug|regionalbahn"
+    # Abenteuer 243: "mit öffentlichen Verkehrsmitteln nach Lembruch" galt nicht als Wunsch nach ÖPNV
+    r"|öffentliche[nmrs]?\s+verkehrsmittel[n]?|öffis?|straßenbahn|tram)\b",
     re.IGNORECASE,
 )
 
@@ -285,7 +287,8 @@ selben Schritt gemeinsam auf statt nacheinander, z. B. `geocode` für alle Orte 
    Anreise vom Wohn- bzw. Abfahrtsort zum Tourstart am ersten Tag (`arrive_by`, Ankunft mit genug Zeit für die
    erste Etappe), Rückreise vom Tourziel am letzten Tag (Abfahrt nach dem geschätzten Etappenende). Übernimm je eine
    passende Verbindung in `outbound_journey` bzw. `return_journey` und berücksichtige die Ankunftszeit bei der
-   ersten Etappe. Fehlt der Abfahrtsort, frage danach. Bei Rad- und MTB-Touren die Regeln zur Fahrradmitnahme
+   ersten Etappe. `transport` bleibt die Fortbewegung auf der Tour (z. B. hiking), nicht public_transport. Fehlt
+   der Abfahrtsort, frage danach. Bei Rad- und MTB-Touren die Regeln zur Fahrradmitnahme
    als `extra_topic` in Schritt 5 recherchieren und darauf hinweisen.
 
 ## Fragen zu Deiner Arbeitsweise
@@ -1096,6 +1099,16 @@ def build_agent() -> Agent[AgentDeps, PlannerOutput]:
             return output
         history_json = ModelMessagesTypeAdapter.dump_python(ctx.messages, mode="json")
         if not researched_for(history_json, output.transport.value):
+            # Abenteuer 243: Wanderung mit ÖPNV-Anreise als transport=public_transport, recherchiert für hiking;
+            # der allgemeine Hinweis brachte gpt-5-mini nur zu weiteren Recherchen für hiking
+            if other := sorted(t for t in research_transports(history_json) if t):
+                raise ModelRetry(
+                    f"Deine Recherche galt transport={', '.join(other)}, der Plan hat aber "
+                    f"transport={output.transport.value}. `transport` ist die Fortbewegung auf den Etappen (zu Fuß: "
+                    "hiking, Rad: cycling); An- und Abreise mit Bahn oder Bus stehen nur in `outbound_journey` bzw. "
+                    "`return_journey`. Setze `transport` passend zu den Etappen oder recherchiere mit "
+                    f"`research_knowledge` für transport={output.transport.value}."
+                )
             raise ModelRetry(
                 "Bevor Du den Plan ausgibst, recherchiere mit `research_knowledge` in der Wissensbasis Regeln und Tipps "
                 "zu Fortbewegungsart, Übernachtung und Region dieser Tour und berücksichtige sie im Plan."

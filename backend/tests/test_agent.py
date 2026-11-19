@@ -29,6 +29,7 @@ from app.agent.plan_schema import AdventurePlan, ClarificationQuestion, TextAnsw
 from app.agent.planner import (
     DAILY_DISTANCE,
     FIXED_DURATION,
+    PUBLIC_TRANSPORT_WORDS,
     QUIET_DISABLED_NOTE,
     QUIET_WORDS,
     ROUTE_WORDS,
@@ -249,6 +250,45 @@ async def test_plan_with_tool_call_and_self_correction(client: httpx.AsyncClient
     assert stored["title"] == "Testtour"
     tools = [c["tool"] for c in stored["messages"][1]["tool_calls"]]
     assert tools == ["estimate_hiking_time", "research_knowledge", "get_weather"]
+
+
+def test_public_transport_words() -> None:
+    """Abenteuer 243: "mit öffentlichen Verkehrsmitteln" galt nicht als Wunsch nach ÖPNV."""
+    for text in ["mit öffentlichen Verkehrsmittel nach Lembruch", "mit den Öffis", "per Straßenbahn", "mit dem Bus"]:
+        assert PUBLIC_TRANSPORT_WORDS.search(text), text
+    assert not PUBLIC_TRANSPORT_WORDS.search("auf der Fahrbahn fahren")
+
+
+async def test_plan_transport_differs_from_research(client: httpx.AsyncClient, user_headers: dict[str, str]) -> None:
+    """Recherche für hiking, Plan mit public_transport: Der Hinweis nennt beide statt nur "recherchiere".
+
+    Abenteuer 243: Wanderung um den Dümmer mit ÖPNV-Anreise, dreimal mit dem allgemeinen Hinweis zurückgewiesen.
+    """
+    adventure = (await client.post("/api/adventures", headers=user_headers, json={})).json()
+    retries: list[str] = []
+
+    def plan(transport: str) -> Callable[[list[ModelMessage]], Step]:
+        def respond(messages: list[ModelMessage]) -> Step:
+            retries[:] = [f for m in messages for part in m.parts if (f := retry_feedback(part)) is not None]
+            return "final_plan", make_plan() | {"transport": transport}
+
+        return respond
+
+    steps: list[Callable[[list[ModelMessage]], Step]] = [
+        lambda _: ("research_knowledge", RESEARCH),
+        lambda _: WEATHER,
+        plan("public_transport"),
+        plan("hiking"),
+    ]
+    calls = iter(steps)
+    with planner_agent.override(model=streaming_model(lambda messages: next(calls)(messages))):
+        response = await client.post(
+            f"/api/chat/{adventure['id']}", headers=user_headers, json={"message": "Morgen mit dem Bus zum Wandern"}
+        )
+
+    assert parse_sse(response.text)[-2]["plan"]["transport"] == "hiking"
+    assert len(retries) == 1
+    assert "Deine Recherche galt transport=hiking, der Plan hat aber transport=public_transport" in retries[0]
 
 
 JOURNEY = {
