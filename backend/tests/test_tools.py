@@ -427,7 +427,7 @@ async def test_route_without_ors_key_uses_brouter(ctx) -> None:
 
 @respx.mock
 async def test_route_estimates_when_all_providers_fail(ctx) -> None:
-    respx.post(url__startswith="https://api.openrouteservice.org/").mock(side_effect=httpx.ReadTimeout("langsam"))
+    respx.post(url__startswith="https://api.heigit.org/openrouteservice/").mock(side_effect=httpx.ReadTimeout("langsam"))
     respx.get(BROUTER_URL).respond(status_code=503)
     result = await plan_route(ctx, [START, END], TransportMode.cycling)
     assert result["estimated"] is True
@@ -454,7 +454,7 @@ def brouter_quiet(request: httpx.Request) -> httpx.Response:
 @pytest.mark.usefixtures("quiet_roads_enabled")
 async def test_route_avoids_main_roads(ctx) -> None:
     """Abenteuer 206: Radwege neben Landesstraßen zählen als Hauptstraße; BRouter bekommt sie als Sperrflächen."""
-    ors = respx.post(url__startswith="https://api.openrouteservice.org/").respond(json=ORS_OK)
+    ors = respx.post(url__startswith="https://api.heigit.org/openrouteservice/").respond(json=ORS_OK)
     overpass = respx.post(url__startswith="https://overpass").respond(json=MAIN_ROAD)
     brouter = respx.get(BROUTER_URL).mock(side_effect=brouter_quiet)
     result = await plan_route(ctx, [START, END], TransportMode.cycling, avoid_main_roads=True)
@@ -753,7 +753,7 @@ async def test_named_route_from_catalog_without_overpass(ctx) -> None:
     }  # fmt: skip
     assert result["source"] == "BRouter trekking entlang Testweg (Verlauf: © OpenStreetMap-Mitwirkende)"
     # Wandern sucht nur Wanderwege im Katalog → live über Waymarked Trails bzw. Overpass (hier nicht erreichbar)
-    respx.post(url__startswith="https://api.openrouteservice.org/").respond(status_code=503)
+    respx.post(url__startswith="https://api.heigit.org/openrouteservice/").respond(status_code=503)
     respx.get(url__startswith=named_route.WAYMARKED_URLS[TransportMode.hiking][0]).respond(status_code=503)
     result = await plan_route(ctx, [START, END], TransportMode.hiking, "Testradweg")
     assert "named_route" not in result and overpass.call_count > 0
@@ -803,7 +803,7 @@ async def test_unroutable_section_of_named_route_is_routed_freely(ctx) -> None:
     """Erreicht kein Router einen Stützpunkt (Radweg über den Abschlussdeich), wird nur dieser Abschnitt zwischen
     Anfang und Ende geroutet, statt die ganze Route ohne Fernweg zu berechnen."""
     await add_test_route()
-    respx.post(url__startswith="https://api.openrouteservice.org/").respond(status_code=404)
+    respx.post(url__startswith="https://api.heigit.org/openrouteservice/").respond(status_code=404)
 
     def brouter(request: httpx.Request) -> httpx.Response:
         if "8.250000,53.000000" in request.url.params["lonlats"]:  # Stützpunkt auf dem Fernweg nicht erreichbar
@@ -881,6 +881,17 @@ def test_leg_follows_named_route_as_far_as_it_goes() -> None:
     # Kurze Etappe im Hinterland, beide Enden 40-70 km vom Fernweg: kein Umweg über den Fernweg
     inland = named_route.guide(graph, [(48.4, 9.0), (48.6, 9.6)])  # ~50 km Luftlinie
     assert inland.off_route_legs == [1] and inland.partial_legs == []
+
+
+def test_partial_leg_bridges_gaps_in_named_route() -> None:
+    """Abenteuer 255: Die Rhein-Route (D8) hat kleine Lücken und endet ~130 km vor Hoek van Holland. Das Teilstück
+    folgt ihr über die Lücken bis zum Ende, statt komplett abseits geroutet zu werden."""
+    west = [(48.0, 8.5 + i * 0.1) for i in range(26)]  # bis 11.0° O
+    east = [(48.0, 11.02 + i * 0.1) for i in range(25)]  # ~1,5 km Lücke, bis 13.42° O
+    graph = named_route.build_graph(["Donauweg"], [(list(range(1, 27)), west), (list(range(31, 56)), east)])
+    route_guide = named_route.guide(graph, [west[0], (48.2, 16.4)])
+    assert route_guide.off_route_legs == [] and route_guide.on_route_km == pytest.approx(365, abs=3)
+    assert route_guide.gap_legs == ["Teilstück 1: 1 km"] and route_guide.partial_legs
 
 
 def test_named_route_follows_long_coastal_bow() -> None:

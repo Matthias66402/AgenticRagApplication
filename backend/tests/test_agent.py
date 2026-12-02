@@ -797,7 +797,7 @@ async def test_plan_must_use_route_along_long_distance_route(
     Eine ältere Route entlang des Fernwegs (z. B. mit besser passenden Etappen) ist dagegen in Ordnung.
     """
     await add_test_route()
-    respx.post(url__startswith="https://api.openrouteservice.org/").respond(status_code=503)
+    respx.post(url__startswith="https://api.heigit.org/openrouteservice/").respond(status_code=503)
     respx.get(BROUTER_URL).respond(json=BROUTER_OK)
     adventure = (await client.post("/api/adventures", headers=user_headers, json={})).json()
     waypoints = [START.model_dump(), END.model_dump()]

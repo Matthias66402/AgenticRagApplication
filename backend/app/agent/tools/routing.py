@@ -20,7 +20,7 @@ from app.agent.tools.around import MAX_STOP_KM, find_outline, merge_segments, pl
 from app.agent.tools.common import haversine_km, http_error_message, tool_error
 from app.agent.tools.named_route import ROUTE_TYPES, Guide, RouteGraph, guide, load_route_graph, merge_graphs
 
-ORS_URL = "https://api.openrouteservice.org/v2/directions/{profile}/geojson"
+ORS_URL = "https://api.heigit.org/openrouteservice/v2/directions/{profile}/geojson"
 BROUTER_URL = "https://brouter.de/brouter"
 
 # (Anbieter, Profil) in Reihenfolge der Präferenz. ORS hängt zeitweise (cycling-regular teils stundenlang),

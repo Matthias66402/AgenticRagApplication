@@ -82,7 +82,7 @@ def test_choose_chain_spaces_stages_evenly_and_prefers_overnight() -> None:
 @respx.mock
 async def test_plan_hut_tour_routes_over_huts_on_the_way(ctx) -> None:  # noqa: F811
     respx.get(geocode_module.NOMINATIM_URL).mock(side_effect=nominatim_huts)
-    respx.post(url__startswith="https://api.openrouteservice.org/").respond(status_code=503)
+    respx.post(url__startswith="https://api.heigit.org/openrouteservice/").respond(status_code=503)
     respx.get(BROUTER_URL).mock(side_effect=brouter_echo)
 
     result = await plan_hut_tour(ctx, START, END, nights=2)
@@ -101,7 +101,7 @@ async def test_plan_hut_tour_routes_over_huts_on_the_way(ctx) -> None:  # noqa: 
 async def test_plan_hut_tour_replaces_hut_with_long_detour(ctx) -> None:  # noqa: F811
     """Führt der Weg zu einer Hütte weit außen herum, liegt sie nicht auf dem Weg und wird ersetzt."""
     respx.get(geocode_module.NOMINATIM_URL).mock(side_effect=nominatim_huts)
-    respx.post(url__startswith="https://api.openrouteservice.org/").respond(status_code=503)
+    respx.post(url__startswith="https://api.heigit.org/openrouteservice/").respond(status_code=503)
 
     def detour_to_osthaus(request: httpx.Request) -> httpx.Response:
         points = [[float(v) for v in p.split(",")] for p in request.url.params["lonlats"].split("|")]

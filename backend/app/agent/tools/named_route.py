@@ -514,9 +514,10 @@ class Guide:
 
 def partial_path(
     graph: RouteGraph, a: Point, b: Point, start: tuple[int, float] | None, goal: tuple[int, float] | None
-) -> tuple[tuple[int, float], tuple[int, float], tuple[list[Point], float]] | None:
+) -> tuple[tuple[int, float], tuple[int, float], tuple[list[Point], float], float] | None:
     """Teilstück mit zu weit entferntem Wegpunkt: dem Fernweg zwischen den Punkten folgen, die Start und Ziel am
-    nächsten liegen, wenn das mindestens PARTIAL_MIN_SHARE der Luftlinie abdeckt; (Einstieg, Ausstieg, Pfad)."""
+    nächsten liegen, wenn das mindestens PARTIAL_MIN_SHARE der Luftlinie abdeckt; (Einstieg, Ausstieg, Pfad, km in
+    überbrückten Lücken des Verlaufs)."""
     entry, exit_ = start or graph.nearest(a), goal or graph.nearest(b)
     if entry is None or exit_ is None or entry[0] == exit_[0]:
         return None
@@ -525,9 +526,14 @@ def partial_path(
     if along < PARTIAL_MIN_SHARE * straight or entry[1] + exit_[1] > PARTIAL_MAX_DETACHED_SHARE * straight:
         return None
     path = graph.shortest_path(entry[0], exit_[0])
+    gaps = 0.0
+    if path is None and (bridged := graph.bridged_path(entry[0], exit_[0])):
+        # Abenteuer 255: Die D-Route 8 (Rhein-Route) hat kleine Lücken in OpenStreetMap; ohne Überbrückung galt
+        # Basel → Hoek van Holland (endet ~130 km hinter dem Fernweg) als komplett abseits
+        path, gaps = (bridged[0], bridged[1]), bridged[2]
     if path is None or path[1] > DETOUR_LIMIT * along + 2:
         return None
-    return entry, exit_, path
+    return entry, exit_, path, gaps
 
 
 def leg_snap_km(straight_km: float) -> float:
@@ -556,7 +562,9 @@ def guide(graph: RouteGraph, waypoints: list[Point], direct_km: list[float] | No
         goal = snaps[leg + 1] or (graph.snap(b, radius) if wider else None)
         far = [str(i + 1) for i, snap in ((leg, start), (leg + 1, goal)) if snap is None]
         if far and (partial := partial_path(graph, a, b, start, goal)):
-            start, goal, path = partial
+            start, goal, path, gaps = partial
+            if gaps:
+                gap_legs.append(f"Teilstück {leg + 1}: {gaps:.0f} km")
             detached = ", ".join(
                 f"Wegpunkt {i + 1} {snap[1]:.0f} km" for i, snap in ((leg, start), (leg + 1, goal)) if snap[1] > radius
             )
