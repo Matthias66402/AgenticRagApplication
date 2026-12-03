@@ -427,7 +427,9 @@ async def test_route_without_ors_key_uses_brouter(ctx) -> None:
 
 @respx.mock
 async def test_route_estimates_when_all_providers_fail(ctx) -> None:
-    respx.post(url__startswith="https://api.heigit.org/openrouteservice/").mock(side_effect=httpx.ReadTimeout("langsam"))
+    respx.post(url__startswith="https://api.heigit.org/openrouteservice/").mock(
+        side_effect=httpx.ReadTimeout("langsam")
+    )
     respx.get(BROUTER_URL).respond(status_code=503)
     result = await plan_route(ctx, [START, END], TransportMode.cycling)
     assert result["estimated"] is True
