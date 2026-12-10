@@ -1016,6 +1016,104 @@ def check_connections_shown(ctx: RunContext[AgentDeps], output: TextAnswer) -> N
         )
 
 
+def check_research_done(history_json: list[Any], output: AdventurePlan) -> None:
+    if researched_for(history_json, output.transport.value):
+        return
+    # Abenteuer 243: Wanderung mit ÖPNV-Anreise als transport=public_transport, recherchiert für hiking;
+    # der allgemeine Hinweis brachte gpt-5-mini nur zu weiteren Recherchen für hiking
+    if other := sorted(t for t in research_transports(history_json) if t):
+        raise ModelRetry(
+            f"Deine Recherche galt transport={', '.join(other)}, der Plan hat aber "
+            f"transport={output.transport.value}. `transport` ist die Fortbewegung auf den Etappen (zu Fuß: "
+            "hiking, Rad: cycling); An- und Abreise mit Bahn oder Bus stehen nur in `outbound_journey` bzw. "
+            "`return_journey`. Setze `transport` passend zu den Etappen oder recherchiere mit "
+            f"`research_knowledge` für transport={output.transport.value}."
+        )
+    raise ModelRetry(
+        "Bevor Du den Plan ausgibst, recherchiere mit `research_knowledge` in der Wissensbasis Regeln und Tipps "
+        "zu Fortbewegungsart, Übernachtung und Region dieser Tour und berücksichtige sie im Plan."
+    )
+
+
+def check_start_date(ctx: RunContext[AgentDeps], output: AdventurePlan) -> None:
+    if output.start_date < ctx.deps.today:
+        raise ModelRetry(f"Das Startdatum {output.start_date} liegt in der Vergangenheit (heute: {ctx.deps.today}).")
+
+
+def check_journeys_searched(ctx: RunContext[AgentDeps], output: AdventurePlan) -> None:
+    if (output.outbound_journey or output.return_journey) and not used_tool(ctx, "find_train_connections"):
+        raise ModelRetry(
+            "An- und Rückreise nur mit Verbindungen aus `find_train_connections` angeben. "
+            "Rufe das Tool auf oder lass outbound_journey/return_journey leer."
+        )
+
+
+def check_stage_limit(output: AdventurePlan) -> None:
+    limit = MAX_STAGE_KM[output.transport]
+    if too_long := [s for s in output.stages if s.distance_km > limit]:
+        days = ", ".join(f"Tag {s.day} ({s.distance_km:g} km)" for s in too_long)
+        raise ModelRetry(
+            f"Etappen zu lang für {output.transport.value} (max. {limit:g} km/Tag): {days}. "
+            "Teile die Strecke anders auf oder frage den Nutzer nach mehr Tagen."
+        )
+
+
+def validate_output(ctx: RunContext[AgentDeps], output: PlannerOutput) -> PlannerOutput:
+    """Alle Prüfungen der Ausgabe; jede Prüfung ist eine eigene check_*-Funktion (siehe failed_check)."""
+    check_default_transport(ctx, output)
+    if isinstance(output, (ClarificationQuestion, TextAnswer)):
+        check_quiet_wish(ctx, output)
+    if isinstance(output, ClarificationQuestion):
+        check_duration_question(ctx, output)
+        check_wild_camping_question(ctx, output)
+        check_circumnavigation_question(ctx, output)
+    if isinstance(output, TextAnswer):
+        check_answer_complete(output)
+        check_no_plan_evasion(ctx)
+        check_connections_shown(ctx, output)
+    if isinstance(output, TrainTripPlan):
+        return check_train_trip(ctx, output)
+    if not isinstance(output, AdventurePlan):
+        return output
+    history_json = ModelMessagesTypeAdapter.dump_python(ctx.messages, mode="json")
+    check_research_done(history_json, output)
+    check_start_date(ctx, output)
+    check_weather(history_json, output)
+    check_named_route_used(ctx, output)
+    check_hut_tour(ctx, output)
+    check_route_wish(ctx, output)
+    check_quiet_wish(ctx, output)
+    check_duplicate_routes(ctx, output)
+    check_round_trip(ctx, output)
+    check_journeys_searched(ctx, output)
+    known = found_connections(ctx)
+    check_journeys_found(ctx, known, {"Anreise": output.outbound_journey, "Rückreise": output.return_journey})
+    output = output.model_copy(
+        update={
+            "outbound_journey": as_found(output.outbound_journey, known),
+            "return_journey": as_found(output.return_journey, known),
+        }
+    )
+    check_stage_distances(output)
+    check_stays(ctx, output)
+    output = check_blocked_sections(ctx, output)
+    check_stage_limit(output)
+    return note_quiet_disabled(ctx, output)
+
+
+def failed_check(exc: ModelRetry) -> str:
+    """Name der innersten check_*-Funktion, die den Retry auslöste (z. B. check_weather), für das Monitoring.
+
+    Aus dem Traceback statt aus der Meldung: Die Texte enthalten Werte des Plans und ändern sich mit den Prompts."""
+    name = "unknown"
+    tb = exc.__traceback__
+    while tb is not None:
+        if (code := tb.tb_frame.f_code).co_name.startswith("check_"):
+            name = code.co_name
+        tb = tb.tb_next
+    return name
+
+
 def build_agent() -> Agent[AgentDeps, PlannerOutput]:
     agent = Agent(
         build_model(get_settings().llm_model, get_settings().llm_requests_per_minute),
@@ -1082,73 +1180,12 @@ def build_agent() -> Agent[AgentDeps, PlannerOutput]:
     @agent.output_validator
     def check_plausibility(ctx: RunContext[AgentDeps], output: PlannerOutput) -> PlannerOutput:
         """Selbstprüfung: Unplausible Pläne gehen mit konkretem Hinweis zurück an das Modell."""
-        check_default_transport(ctx, output)
-        if isinstance(output, (ClarificationQuestion, TextAnswer)):
-            check_quiet_wish(ctx, output)
-        if isinstance(output, ClarificationQuestion):
-            check_duration_question(ctx, output)
-            check_wild_camping_question(ctx, output)
-            check_circumnavigation_question(ctx, output)
-        if isinstance(output, TextAnswer):
-            check_answer_complete(output)
-            check_no_plan_evasion(ctx)
-            check_connections_shown(ctx, output)
-        if isinstance(output, TrainTripPlan):
-            return check_train_trip(ctx, output)
-        if not isinstance(output, AdventurePlan):
-            return output
-        history_json = ModelMessagesTypeAdapter.dump_python(ctx.messages, mode="json")
-        if not researched_for(history_json, output.transport.value):
-            # Abenteuer 243: Wanderung mit ÖPNV-Anreise als transport=public_transport, recherchiert für hiking;
-            # der allgemeine Hinweis brachte gpt-5-mini nur zu weiteren Recherchen für hiking
-            if other := sorted(t for t in research_transports(history_json) if t):
-                raise ModelRetry(
-                    f"Deine Recherche galt transport={', '.join(other)}, der Plan hat aber "
-                    f"transport={output.transport.value}. `transport` ist die Fortbewegung auf den Etappen (zu Fuß: "
-                    "hiking, Rad: cycling); An- und Abreise mit Bahn oder Bus stehen nur in `outbound_journey` bzw. "
-                    "`return_journey`. Setze `transport` passend zu den Etappen oder recherchiere mit "
-                    f"`research_knowledge` für transport={output.transport.value}."
-                )
-            raise ModelRetry(
-                "Bevor Du den Plan ausgibst, recherchiere mit `research_knowledge` in der Wissensbasis Regeln und Tipps "
-                "zu Fortbewegungsart, Übernachtung und Region dieser Tour und berücksichtige sie im Plan."
-            )
-        if output.start_date < ctx.deps.today:
-            raise ModelRetry(
-                f"Das Startdatum {output.start_date} liegt in der Vergangenheit (heute: {ctx.deps.today})."
-            )
-        check_weather(history_json, output)
-        check_named_route_used(ctx, output)
-        check_hut_tour(ctx, output)
-        check_route_wish(ctx, output)
-        check_quiet_wish(ctx, output)
-        check_duplicate_routes(ctx, output)
-        check_round_trip(ctx, output)
-        if (output.outbound_journey or output.return_journey) and not used_tool(ctx, "find_train_connections"):
-            raise ModelRetry(
-                "An- und Rückreise nur mit Verbindungen aus `find_train_connections` angeben. "
-                "Rufe das Tool auf oder lass outbound_journey/return_journey leer."
-            )
-        known = found_connections(ctx)
-        check_journeys_found(ctx, known, {"Anreise": output.outbound_journey, "Rückreise": output.return_journey})
-        output = output.model_copy(
-            update={
-                "outbound_journey": as_found(output.outbound_journey, known),
-                "return_journey": as_found(output.return_journey, known),
-            }
-        )
-        check_stage_distances(output)
-        check_stays(ctx, output)
-        output = check_blocked_sections(ctx, output)
-        limit = MAX_STAGE_KM[output.transport]
-        too_long = [s for s in output.stages if s.distance_km > limit]
-        if too_long:
-            days = ", ".join(f"Tag {s.day} ({s.distance_km:g} km)" for s in too_long)
-            raise ModelRetry(
-                f"Etappen zu lang für {output.transport.value} (max. {limit:g} km/Tag): {days}. "
-                "Teile die Strecke anders auf oder frage den Nutzer nach mehr Tagen."
-            )
-        return note_quiet_disabled(ctx, output)
+        try:
+            return validate_output(ctx, output)
+        except ModelRetry as exc:
+            if not ctx.partial_output:  # nur die endgültige Ausgabe zählt, keine Teilausgaben beim Streamen
+                ctx.deps.validator_retries.append(failed_check(exc))
+            raise
 
     return agent
 

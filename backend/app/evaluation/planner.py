@@ -20,6 +20,7 @@ import json
 import statistics
 import sys
 import time
+from collections import Counter
 from collections.abc import AsyncGenerator, Iterator
 from contextlib import ExitStack, asynccontextmanager, contextmanager, suppress
 from dataclasses import asdict, dataclass, field
@@ -84,6 +85,8 @@ class CaseRun:
     reasoning_tokens: int = 0
     cost_usd: float = 0.0
     retries: int = 0
+    # Prüfungen der Planer-Ausgabe mit Retry (Name -> Anzahl); `retries` zählt zusätzlich Schema- und Tool-Retries
+    retried_checks: dict[str, int] = field(default_factory=dict)
     # Wartezeit auf Tools (parallele Aufrufe zählen einmal); der Rest der Laufzeit entfällt auf das Modell
     tool_seconds: float = 0.0
     tool_calls: dict[str, int] = field(default_factory=dict)
@@ -309,6 +312,7 @@ async def run_case(case: dict[str, Any], number: int, http: httpx.AsyncClient) -
     run.seconds = round(time.perf_counter() - started, 1)
     run.tool_seconds = round(covered_seconds(tool_spans), 1)
     run.tool_durations = tool_durations
+    run.retried_checks = dict(Counter(deps.validator_retries))
     if (prefetch := state.get("prefetch")) is not None:
         run.intake = prefetch.model_dump(mode="json")
     measure_usage(run, responses)
@@ -376,6 +380,7 @@ def summarize(runs: list[CaseRun]) -> dict[str, Any]:
         "passed": sum(r.passed for r in runs),
         "errors": sum(r.error is not None for r in runs),
         "retries": sum(r.retries for r in runs),
+        "retried_checks": dict(sum((Counter(r.retried_checks) for r in runs), Counter()).most_common()),
         "mean_seconds": mean("seconds"),
         "mean_tool_seconds": mean("tool_seconds"),
         "mean_requests": mean("requests"),

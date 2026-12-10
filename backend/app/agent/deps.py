@@ -29,3 +29,5 @@ class AgentDeps:
     # Hinweis aus dem Intake für die Anweisungen des Planers in diesem Lauf (z. B. aufgelöstes Startdatum); nicht in
     # der Nutzernachricht, weil er nur für die aktuelle Nachricht gilt und spätere Läufe ihn sonst als Nutzertext läsen
     intake_note: str | None = None
+    # Prüfungen der Planer-Ausgabe, die in diesem Lauf einen Retry auslösten (Name je Retry, für das Monitoring)
+    validator_retries: list[str] = field(default_factory=list)

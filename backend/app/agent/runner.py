@@ -26,6 +26,8 @@ class RunOutcome:
     error_kind: ErrorKind | None = None
     # Feste Absage ohne Planer (Knoten reject_off_topic): "fachfremd" bzw. "intern"
     rejected: str | None = None
+    # Prüfungen der Planer-Ausgabe, die einen Retry auslösten (AgentDeps.validator_retries), je Retry ein Name
+    validator_retries: list[str] = field(default_factory=list)
 
     @property
     def failed_tools(self) -> list[str]:
@@ -82,5 +84,6 @@ async def run_planner(
         if final is not None:
             _apply_state(final, outcome)
 
+    outcome.validator_retries = list(deps.validator_retries)
     if outcome.error:
         yield {"type": "error", "message": outcome.error}

@@ -102,6 +102,9 @@ def trace_metadata(outcome: RunOutcome) -> dict[str, Any]:
         "tool_calls": len(outcome.tool_calls),
         "tool_errors": sum(bool(call.get("failed")) for call in outcome.tool_calls),
         "failed_tools": outcome.failed_tools,
+        # Wie oft und von welchen Prüfungen das Modell nachbessern musste: zeigt, wo es schwächelt
+        "validator_retries": len(outcome.validator_retries),
+        "retried_checks": sorted(set(outcome.validator_retries)),
     }
     if outcome.error:
         metadata["error_kind"] = outcome.error_kind or "other"

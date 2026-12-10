@@ -10,7 +10,7 @@ from typing import Any
 import httpx
 import pytest
 import respx
-from pydantic_ai import ModelMessage, ModelResponse
+from pydantic_ai import ModelMessage, ModelResponse, ModelRetry
 from pydantic_ai.exceptions import ModelRateLimitError, ModelTimeoutError, UsageLimitExceeded
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -19,7 +19,7 @@ from app.agent.deps import AgentDeps
 from app.agent.graph import INTERNAL_MESSAGE, NETWORK_ERROR_MESSAGE, OFF_TOPIC_MESSAGE, planner_graph
 from app.agent.intake import Prefetch, conversation_context, intake_agent, intake_prompt, plan_prefetch
 from app.agent.plan_schema import TransportMode
-from app.agent.planner import planner_agent
+from app.agent.planner import failed_check, planner_agent
 from app.agent.runner import RunOutcome, run_planner
 from app.agent.tools import geocode as geocode_module
 from app.api.chat import trace_metadata
@@ -175,7 +175,35 @@ def test_trace_metadata_lists_failed_tools() -> None:
     )
     assert trace_metadata(outcome) == {
         "outcome": "answer", "tool_calls": 5, "tool_errors": 3, "failed_tools": ["get_weather", "plan_route"],
+        "validator_retries": 0, "retried_checks": [],
     }  # fmt: skip
+
+
+async def test_validator_retries_are_named(deps: AgentDeps) -> None:
+    """Plan ohne Wetter-Zusammenfassung: check_weather schickt ihn zurück, der Retry steht im Trace."""
+    without = make_plan() | {"weather_summary": None}
+    steps = (("research_knowledge", RESEARCH), WEATHER, ("final_plan", without), ("final_plan", make_plan()))
+    with planner_agent.override(model=scripted_model(*steps)):
+        _, outcome = await collect("Wanderung", deps)
+    assert outcome.plan is not None and outcome.validator_retries == ["check_weather"]
+    metadata = trace_metadata(outcome)
+    assert metadata["validator_retries"] == 1 and metadata["retried_checks"] == ["check_weather"]
+
+
+def test_failed_check_names_innermost_check() -> None:
+    """Verschachtelte Prüfungen (check_train_trip → check_access) zählen unter der innersten."""
+
+    def check_outer() -> None:
+        check_inner()
+
+    def check_inner() -> None:
+        raise ModelRetry("zu weit")
+
+    try:
+        check_outer()
+    except ModelRetry as exc:
+        assert failed_check(exc) == "check_inner"
+    assert failed_check(ModelRetry("ohne Traceback")) == "unknown"
 
 
 GARMISCH = {
@@ -307,6 +335,7 @@ async def test_internal_question_is_rejected_without_planner(deps: AgentDeps) ->
     assert outcome.answer == INTERNAL_MESSAGE and outcome.history_json is None
     assert trace_metadata(outcome) == {
         "outcome": "rejected", "rejected": "intern", "tool_calls": 0, "tool_errors": 0, "failed_tools": [],
+        "validator_retries": 0, "retried_checks": [],
     }  # fmt: skip
 
 
