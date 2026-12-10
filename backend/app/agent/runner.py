@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.agent.deps import AgentDeps
-from app.agent.graph import USAGE_LIMITS, PlannerState, planner_graph
+from app.agent.graph import USAGE_LIMITS, ErrorKind, PlannerState, planner_graph
 from app.agent.plan_schema import AdventurePlan, ClarificationQuestion, TrainTripPlan
 
 __all__ = ["USAGE_LIMITS", "RunOutcome", "run_planner"]
@@ -23,6 +23,15 @@ class RunOutcome:
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     history_json: list[Any] | None = None
     error: str | None = None
+    error_kind: ErrorKind | None = None
+    # Feste Absage ohne Planer (Knoten reject_off_topic): "fachfremd" bzw. "intern"
+    rejected: str | None = None
+
+    @property
+    def failed_tools(self) -> list[str]:
+        """Tools, die ein Fehler-Ergebnis lieferten, je Name einmal. Der Planer arbeitet dann mit Fallback weiter,
+        der Lauf zählt also nicht als Fehler; so werden Ausfälle externer APIs (ORS, Open-Meteo, Bahn) sichtbar."""
+        return sorted({call["tool"] for call in self.tool_calls if call.get("failed")})
 
 
 def _apply_state(state: PlannerState, outcome: RunOutcome) -> None:
@@ -34,6 +43,9 @@ def _apply_state(state: PlannerState, outcome: RunOutcome) -> None:
     outcome.answer = state.get("answer")
     outcome.history_json = state.get("new_history_json")
     outcome.error = state.get("error")
+    outcome.error_kind = state.get("error_kind")
+    if (prefetch := state.get("prefetch")) and prefetch.off_topic:
+        outcome.rejected = prefetch.off_topic
 
 
 async def run_planner(
@@ -65,6 +77,7 @@ async def run_planner(
             yield event
     except Exception as exc:  # Fehler im Graphen selbst; Fehler des Agenten fängt schon der Planer-Knoten ab
         outcome.error = f"Fehler bei der Planung: {type(exc).__name__}: {exc}"
+        outcome.error_kind = "graph"
     else:
         if final is not None:
             _apply_state(final, outcome)

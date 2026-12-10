@@ -53,7 +53,13 @@ from pydantic_ai import (
     UsageLimits,
     UserPromptPart,
 )
-from pydantic_ai.exceptions import AgentRunError, ModelConnectionError, ModelRateLimitError, ModelRequestTimeout
+from pydantic_ai.exceptions import (
+    AgentRunError,
+    ModelConnectionError,
+    ModelRateLimitError,
+    ModelRequestTimeout,
+    UsageLimitExceeded,
+)
 
 from app.agent.deps import AgentDeps
 from app.agent.intake import Prefetch, plan_prefetch
@@ -112,6 +118,10 @@ class PrefetchedCall(TypedDict):
     result: Any
 
 
+# graph: Ausnahme im Graphen selbst (app.agent.runner), alle anderen im Planer-Knoten
+ErrorKind = Literal["rate_limit", "network", "usage_limit", "agent", "other", "graph"]
+
+
 class PlannerState(TypedDict, total=False):
     message: str
     # Bisheriger Verlauf im PydanticAI-Format (Adventure.agent_history)
@@ -126,6 +136,8 @@ class PlannerState(TypedDict, total=False):
     # Antwort ohne Plan, inkl. der in diesem Lauf gefundenen Bahnverbindungen
     answer: str | None
     error: str | None
+    # Art des Fehlers für das Monitoring (Trace-Metadaten), z. B. um Anfragelimit und Bugs getrennt zu zählen
+    error_kind: ErrorKind | None
 
 
 def _preview(content: Any) -> str:
@@ -267,16 +279,19 @@ async def planner(state: PlannerState, runtime: Runtime[AgentDeps]) -> PlannerSt
     except ModelRateLimitError:
         # Trotz Drosselung möglich, z. B. wenn ein anderer Prozess (Evaluation) dasselbe Limit nutzt
         return {
-            "error": "Das Sprachmodell ist gerade ausgelastet (Anfragelimit erreicht). Bitte in einer Minute erneut senden."
+            "error": "Das Sprachmodell ist gerade ausgelastet (Anfragelimit erreicht). Bitte in einer Minute erneut senden.",
+            "error_kind": "rate_limit",
         }
     except Exception as exc:
         if is_network_error(exc):
             logger.warning("Planer ohne Verbindung zum Sprachmodell: %s: %s", type(exc).__name__, exc)
-            return {"error": NETWORK_ERROR_MESSAGE}
+            return {"error": NETWORK_ERROR_MESSAGE, "error_kind": "network"}
         if isinstance(exc, AgentRunError):
-            return {"error": f"Der Agent konnte die Anfrage nicht abschließen: {exc}"}
+            # UsageLimitExceeded ist ein AgentRunError: eigene Art, weil sie auf einen Lauf in Schleifen hinweist
+            kind: ErrorKind = "usage_limit" if isinstance(exc, UsageLimitExceeded) else "agent"
+            return {"error": f"Der Agent konnte die Anfrage nicht abschließen: {exc}", "error_kind": kind}
         # Anbieterfehler sollen den Stream sauber beenden
-        return {"error": f"Fehler bei der Planung: {type(exc).__name__}: {exc}"}
+        return {"error": f"Fehler bei der Planung: {type(exc).__name__}: {exc}", "error_kind": "other"}
     return {}  # Stream ohne Ergebnis-Event: finish_error, Antworttext wie bisher aus app.api.chat
 
 

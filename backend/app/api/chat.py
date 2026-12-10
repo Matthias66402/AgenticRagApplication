@@ -89,7 +89,25 @@ def outcome_kind(outcome: RunOutcome) -> str:
     """Art des Ergebnisses, z. B. zum Filtern der Traces in Langfuse."""
     if outcome.error:
         return "error"
+    if outcome.rejected:  # sonst als "answer" nicht von Smalltalk und Bahnauskunft zu unterscheiden
+        return "rejected"
     return "plan" if outcome.plan else "question" if outcome.question else "answer" if outcome.answer else "none"
+
+
+def trace_metadata(outcome: RunOutcome) -> dict[str, Any]:
+    """Metadaten des Traces zum Auswerten über alle Läufe: Verteilung der Ausgänge, Fehlerart und Tools mit
+    Fehler-Ergebnis (Ausfälle externer APIs, die der Planer per Fallback abfängt und die sonst nicht auffallen)."""
+    metadata: dict[str, Any] = {
+        "outcome": outcome_kind(outcome),
+        "tool_calls": len(outcome.tool_calls),
+        "tool_errors": sum(bool(call.get("failed")) for call in outcome.tool_calls),
+        "failed_tools": outcome.failed_tools,
+    }
+    if outcome.error:
+        metadata["error_kind"] = outcome.error_kind or "other"
+    if outcome.rejected:
+        metadata["rejected"] = outcome.rejected
+    return metadata
 
 
 def with_unanswered_message(history: list[Any], user_message: str) -> list[Any]:
@@ -171,7 +189,7 @@ async def chat(
                         yield sse(event)
                 trace.update(
                     output=assistant_text(outcome),
-                    metadata={"outcome": outcome_kind(outcome), "tool_calls": len(outcome.tool_calls)},
+                    metadata=trace_metadata(outcome),
                     **({"level": "ERROR", "status_message": outcome.error} if outcome.error else {}),
                 )
 

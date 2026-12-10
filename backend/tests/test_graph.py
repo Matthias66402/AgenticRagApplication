@@ -11,7 +11,7 @@ import httpx
 import pytest
 import respx
 from pydantic_ai import ModelMessage, ModelResponse
-from pydantic_ai.exceptions import ModelTimeoutError
+from pydantic_ai.exceptions import ModelRateLimitError, ModelTimeoutError, UsageLimitExceeded
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 
@@ -22,6 +22,7 @@ from app.agent.plan_schema import TransportMode
 from app.agent.planner import planner_agent
 from app.agent.runner import RunOutcome, run_planner
 from app.agent.tools import geocode as geocode_module
+from app.api.chat import trace_metadata
 from app.config import get_settings
 from app.db import SessionLocal
 from tests.test_agent import RESEARCH, WEATHER, make_plan, scripted_model
@@ -112,6 +113,7 @@ async def test_runner_reports_agent_errors(deps: AgentDeps) -> None:
     assert events == [{"type": "error", "message": "Fehler bei der Planung: RuntimeError: Anbieter nicht erreichbar"}]
     assert outcome.error == events[0]["message"]
     assert outcome.history_json is None
+    assert trace_metadata(outcome)["outcome"] == "error" and trace_metadata(outcome)["error_kind"] == "other"
 
 
 def dns_failure() -> Exception:
@@ -139,7 +141,41 @@ async def test_runner_reports_network_errors_clearly(deps: AgentDeps, error: Exc
     with planner_agent.override(model=FunctionModel(stream_function=fail)):
         events, outcome = await collect("Hallo", deps)
     assert events == [{"type": "error", "message": NETWORK_ERROR_MESSAGE}]
-    assert outcome.error == NETWORK_ERROR_MESSAGE
+    assert outcome.error == NETWORK_ERROR_MESSAGE and outcome.error_kind == "network"
+
+
+@pytest.mark.parametrize(
+    ("error", "kind"),
+    [
+        (ModelRateLimitError("gpt-5-mini", "Rate limit reached"), "rate_limit"),
+        (UsageLimitExceeded("The next request would exceed the request_limit of 40"), "usage_limit"),
+    ],
+)
+async def test_runner_reports_error_kind(deps: AgentDeps, error: Exception, kind: str) -> None:
+    async def fail(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        raise error
+        yield ""  # pragma: no cover
+
+    with planner_agent.override(model=FunctionModel(stream_function=fail)):
+        _, outcome = await collect("Hallo", deps)
+    assert outcome.error and outcome.error_kind == kind
+
+
+def test_trace_metadata_lists_failed_tools() -> None:
+    """Ausfälle externer APIs fängt der Planer per Fallback ab; der Lauf zählt nicht als Fehler, die Tools stehen im Trace."""
+    outcome = RunOutcome(
+        answer="Hier Deine Route.",
+        tool_calls=[
+            {"id": "1", "tool": "plan_route", "failed": True},
+            {"id": "2", "tool": "plan_route", "failed": False},
+            {"id": "3", "tool": "get_weather", "failed": True},
+            {"id": "4", "tool": "plan_route", "failed": True},
+            {"id": "5", "tool": "geocode"},
+        ],
+    )
+    assert trace_metadata(outcome) == {
+        "outcome": "answer", "tool_calls": 5, "tool_errors": 3, "failed_tools": ["get_weather", "plan_route"],
+    }  # fmt: skip
 
 
 GARMISCH = {
@@ -258,6 +294,7 @@ async def test_off_topic_message_is_rejected_without_planner(deps: AgentDeps) ->
         events, outcome = await collect("Wo leben Löwen?", deps)
     assert events == []
     assert outcome.answer == OFF_TOPIC_MESSAGE and outcome.history_json is None and outcome.error is None
+    assert outcome.rejected == "fachfremd" and trace_metadata(outcome)["outcome"] == "rejected"
 
 
 async def test_internal_question_is_rejected_without_planner(deps: AgentDeps) -> None:
@@ -268,6 +305,9 @@ async def test_internal_question_is_rejected_without_planner(deps: AgentDeps) ->
         events, outcome = await collect(message, deps)
     assert events == []
     assert outcome.answer == INTERNAL_MESSAGE and outcome.history_json is None
+    assert trace_metadata(outcome) == {
+        "outcome": "rejected", "rejected": "intern", "tool_calls": 0, "tool_errors": 0, "failed_tools": [],
+    }  # fmt: skip
 
 
 async def test_question_about_approach_reaches_planner(deps: AgentDeps) -> None:
