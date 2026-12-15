@@ -258,7 +258,7 @@ Wer eine Einstellung in `config.py` ergänzt, trägt sie also auch in `.env.exam
 
 | Variable | Bedeutung |
 |---|---|
-| `LLM_MODEL` | PydanticAI-Modellname, z. B. `openai:gpt-5-mini`, `anthropic:claude-sonnet-5-5`, `ollama:llama3.3` |
+| `LLM_MODEL` | PydanticAI-Modellname, z. B. `openai:gpt-4.1-mini`, `anthropic:claude-sonnet-5-5`, `ollama:llama3.3` |
 | `LLM_REQUESTS_PER_MINUTE` | Anfragelimit des API-Keys je Modell; Intake, Planer, Recherche-Agent und Relevanzprüfung senden höchstens so viele Modellaufrufe je Minute und Modell und warten sonst. 0 = nicht drosseln. |
 | `LLM_REASONING_EFFORT` | Optional: Reasoning-Aufwand des Planers bei Reasoning-Modellen (`minimal`, `low`, `medium`, `high`). Leer = Standard des Modells; `low` spart Tokens, verschlechterte aber die Planung (siehe „Planer messen“). |
 | `INTAKE_MODEL` | Kleines Modell im ersten Knoten des Graphen; bestimmt vorab Orte und Startdatum, die vor dem Planer nachgeschlagen bzw. aufgelöst werden (Standard `openai:gpt-4o-mini`). Leer = aus. |

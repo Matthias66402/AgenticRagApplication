@@ -25,7 +25,7 @@ class Settings(BaseSettings):
     admin_email: str = "admin@example.com"
     admin_password: str = "admin12345"
 
-    llm_model: str = "openai:gpt-5-mini"
+    llm_model: str = "openai:gpt-4.1-mini"
     # Reasoning-Aufwand des Planers (minimal, low, medium, high); leer = Standard des Modells
     llm_reasoning_effort: str = ""
     # Anfragelimit des API-Keys je Modell (Anfragen pro Minute) für alle Agenten; 0 = nicht drosseln
