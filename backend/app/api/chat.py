@@ -22,6 +22,7 @@ from app.models import Adventure, AdventureStatus, ChatMessage
 from app.observability import chat_turn, register_home_address
 from app.rag.attribution import knowledge_attributions, merge_attributions
 from app.schemas.adventure import ChatRequest
+from app.versions import version_metadata
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 
@@ -184,7 +185,9 @@ async def chat(
                 settings=settings, http=http, session_factory=SessionLocal, user_name=user_name, routes=pending_routes,
                 home=home, default_transport=default_transport,
             )  # fmt: skip
-            with chat_turn(message=data.message, user_id=user_id, adventure_id=adventure_id) as trace:
+            with chat_turn(
+                message=data.message, user_id=user_id, adventure_id=adventure_id, versions=version_metadata()
+            ) as trace:
                 async with aclosing(run_planner(data.message, history, deps, outcome)) as events:
                     async for event in events:
                         if await request.is_disconnected():

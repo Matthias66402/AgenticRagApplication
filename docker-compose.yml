@@ -29,6 +29,8 @@ services:
       - "8010:8000"
     volumes:
       - ./backend:/app
+      # Nur zum Lesen des aktuellen Commits für Traces und Evaluationsberichte (app/versions.py)
+      - ./.git:/.git:ro
     depends_on:
       db:
         condition: service_healthy

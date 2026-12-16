@@ -130,8 +130,9 @@ def observe(name: str, as_type: str = "span", **kwargs: Any) -> Iterator[Any]:
 
 
 @contextmanager
-def chat_turn(*, message: str, user_id: int, adventure_id: int) -> Iterator[Any]:
-    """Wurzel eines Traces je Chat-Nachricht; User und Session gelten für alle Observations darin."""
+def chat_turn(*, message: str, user_id: int, adventure_id: int, versions: dict[str, str]) -> Iterator[Any]:
+    """Wurzel eines Traces je Chat-Nachricht; User, Session und `versions` (app.versions) gelten für alle
+    Observations darin."""
     if not _enabled:
         yield _NoopObservation()
         return
@@ -144,7 +145,7 @@ def chat_turn(*, message: str, user_id: int, adventure_id: int) -> Iterator[Any]
             session_id=f"adventure-{adventure_id}",
             trace_name="chat-turn",
             tags=["chat"],
-            metadata={"adventure_id": str(adventure_id)},
+            metadata={"adventure_id": str(adventure_id)} | versions,
         ),
     ):
         yield root

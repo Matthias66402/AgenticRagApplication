@@ -53,6 +53,7 @@ from app.agent.research import research_agent
 from app.config import get_settings
 from app.db import SessionLocal, engine
 from app.rag.relevance import get_relevance_agent
+from app.versions import git_commit, prompt_hashes
 
 CASES_FILE = Path(__file__).parent / "planner_cases.json"
 OUTPUT_NAMES = {
@@ -418,6 +419,8 @@ async def run(cases: list[dict[str, Any]], repeat: int) -> list[CaseRun]:
 def print_report(report: dict[str, Any]) -> None:
     s, c = report["summary"], report["config"]
     print(f"Variante {c['label']!r} · {c['llm_model']} · Reasoning {c['reasoning_effort'] or 'Standard'}")
+    prompts = " · ".join(f"{name} {value}" for name, value in c["prompt_hashes"].items())
+    print(f"Commit {c['git_commit'] or 'unbekannt'} · Prompts: {prompts}")
     print(f"Bestanden {s['passed']}/{s['runs']} · Abbrüche {s['errors']} · Wiederholungen {s['retries']} · "
           f"Kosten {s['total_cost_usd']:.3f} $")  # fmt: skip
     print(f"Mittel je Anfrage: {s['mean_seconds']:.0f} s (davon Tools {s['mean_tool_seconds']:.0f} s) · "
@@ -455,6 +458,7 @@ async def main(argv: list[str]) -> int:
     if args.case:
         cases = [c for c in cases if c["id"] in args.case]
     settings = get_settings()
+    commit = git_commit()  # vor den Läufen: Ein Commit währenddessen gehört nicht zum geladenen Code
     try:
         runs = await run(cases, args.repeat)
     finally:
@@ -463,6 +467,8 @@ async def main(argv: list[str]) -> int:
         "created_at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
         "config": {
             "label": args.label,
+            "git_commit": commit,
+            "prompt_hashes": prompt_hashes(),
             "llm_model": settings.llm_model,
             "research_model": settings.research_model,
             "intake_model": settings.intake_model or None,

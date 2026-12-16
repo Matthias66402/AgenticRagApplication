@@ -65,6 +65,8 @@ class Settings(BaseSettings):
     langfuse_public_key: str = ""
     langfuse_secret_key: str = ""
     langfuse_tracing_enabled: bool = True
+    # Git-Commit für Traces und Evaluationsberichte, nur falls kein .git-Verzeichnis lesbar ist (app/versions.py)
+    git_commit: str = ""
 
     @property
     def overpass_url_list(self) -> list[str]:

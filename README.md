@@ -175,6 +175,8 @@ docker compose exec backend python -m app.evaluation.planner --case bahnauskunft
 docker compose exec -e LLM_REASONING_EFFORT=low backend python -m app.evaluation.planner --label low --output /app/low.json
 ```
 
+Der Bericht nennt Git-Commit und Hash je Prompt (`config.git_commit`, `config.prompt_hashes`), damit klar ist, welche Fassung gemessen wurde. Prompt-Änderungen am besten einzeln committen und davor und danach messen.
+
 Gemessen werden Laufzeit (davon Wartezeit auf Tools), die Phasen des Graphen (Intake, Vorab-Phase, Planer), Dauer je Tool, Modellaufrufe (auch je Modell), Eingabe-, Cache-, Ausgabe- und Reasoning-Tokens, Kosten und Wiederholungen durch die Selbstprüfung. Die Qualitätsprüfungen je Fall: erwarteter Ausgabetyp, beide Pflichtsuchen des Recherche-Agenten in der Wissensbasis, Packliste und Sicherheitshinweise, Quellen, Routen-IDs aus `plan_route`, Unterkünfte nur aus `find_accommodation` bzw. `plan_hut_tour`, An- und Rückreise bzw. Weg zum Bahnhof, wo verlangt, und bei Fernweg-Touren eine Route ohne Teilstücke abseits des Fernwegs. Ein Durchlauf (alle Fälle, je 2 Läufe) kostet etwa 0,17-0,21 $ und dauert rund 20-30 Minuten. Er belegt dasselbe Ratenlimit wie die App; währenddessen die App nicht nutzen, sonst scheitern Anfragen mit „Anfragelimit erreicht“.
 
 Stand 02.11.2026 (gpt-5-mini als Planer, Standard-Reasoning; 9 Fälle mit je 2 Läufen, Mittel je Anfrage). Vorher: Planer als einzelner PydanticAI-Agent. Nachher: LangGraph mit Intake (gpt-4o-mini), Geocoding und Recherche als parallele Vorab-Knoten und gebündelter Relevanzprüfung.
@@ -241,6 +243,7 @@ Beide Downloads gibt es als Schaltflächen in der Planansicht.
 
 - **Ein Trace je Nachricht** mit der Wurzel `chat-turn`: Eingabe ist die Nutzernachricht, Ausgabe die Antwort bzw. der Plantext, Metadaten enthalten das Ergebnis (`plan`, `question`, `answer`, `error`) und die Zahl der Tool-Aufrufe. Fehlgeschlagene Läufe sind als `ERROR` markiert.
 - **Darunter:** der Intake-Agent `intake`, bei einer neuen Tour der Recherche-Agent aus der Vorab-Phase, dann der Agent `adventure-planner` mit jedem Modellaufruf als Generation (Modell, Tokens, Kosten, Reasoning-Zusammenfassung), die Tool-Aufrufe, darunter der Recherche-Agent `knowledge-researcher` mit der Wissenssuche `retrieve-knowledge` (Anfrage, Treffer mit Ähnlichkeit, Embedding) und die Relevanzprüfung `relevance-grader`.
+- **Prompt- und Codestand:** `prompt_planner`, `prompt_intake`, `prompt_research` und `prompt_relevance` (kurzer Hash der jeweiligen `INSTRUCTIONS`) sowie `git_commit` stehen in den Metadaten jeder Nachricht, auch an den Beobachtungen darunter (`app/versions.py`). So lassen sich z. B. Validator-Retries vor und nach einer Prompt-Änderung vergleichen. Den Commit liest das Backend aus dem nur lesend eingebundenen `.git`. Er deckt auch Tool-Docstrings und Feldbeschreibungen ab; nicht committete Änderungen daran sind nicht erkennbar.
 - **Sessions und Nutzer:** Alle Nachrichten eines Abenteuers bilden die Session `adventure-<id>`; als Nutzer wird die numerische ID übertragen, nicht die E-Mail.
 - **Maskierte Wohnadresse:** Straße und Hausnummer aus dem Profil werden vor dem Export durch `[Adresse]` bzw. `[Straße]` ersetzt (auch in Tool-Argumenten, Geocoding-Ergebnissen und Reasoning). Ort und Koordinaten bleiben sichtbar, abgekürzte Schreibweisen wie „Nelkenstr.“ werden nicht erkannt.
 
@@ -271,6 +274,7 @@ Wer eine Einstellung in `config.py` ergänzt, trägt sie also auch in `.env.exam
 | `TRANSIT_API_URL` | Fahrplanauskunft für An- und Abreise mit Bahn/ÖPNV. Standard ist die offene MOTIS-Instanz von [Transitous](https://transitous.org) (ohne Key; verlangt einen aussagekräftigen User-Agent, dafür wird `NOMINATIM_USER_AGENT` mitgeschickt); jede andere MOTIS-Instanz funktioniert ebenso. Leer = aus. |
 | `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` | Optional, aktivieren das Tracing mit Langfuse (siehe oben). `LANGFUSE_TRACING_ENABLED=false` schaltet es trotz Keys ab. |
 | `LANGFUSE_BASE_URL` / `LANGFUSE_TRACING_ENVIRONMENT` | Langfuse-Instanz (Standard EU-Cloud `https://cloud.langfuse.com`) und Umgebung der Traces, z. B. `development` oder `production` |
+| `GIT_COMMIT` | Commit für Traces und Evaluationsberichte; nur nötig, wenn kein `.git`-Verzeichnis eingebunden ist (z. B. eigenständiges Image). |
 | `MAP_TILE_URL` | Kartenkacheln für den PDF-Export (Standard: OpenStreetMap, Tile-Policy beachten). Leer = PDF ohne Kartenhintergrund. |
 
 Hinweis zu OpenAI: Ein Projekt mit niedrigem Ratenlimit (z. B. 5 Anfragen pro Minute) bremst den Agenten spürbar, weil jeder Tool-Schritt eine LLM-Anfrage ist und jede Wissenssuche eine weitere für die Relevanzprüfung kostet.
@@ -290,6 +294,7 @@ backend/app/
   export/      pdf.py, gpx.py, basemap.py (OSM-Kartenhintergrund), filename.py
   api/         auth, users, adventures (inkl. PDF/GPX), chat (SSE), documents
   observability.py  Tracing mit Langfuse (inkl. Maskierung der Wohnadresse)
+  versions.py       Prompt-Hashes und Git-Commit für Traces und Evaluationsberichte
   check_config.py   Prüft .env.example gegen config.py (läuft in GitHub Actions)
   seed/        Admin-Seed, Wikivoyage-Import, Fernweg-Import, Beispieldokumente (documents/*.md)
 frontend/src/
