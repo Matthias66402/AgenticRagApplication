@@ -305,6 +305,7 @@ async def run_case(case: dict[str, Any], number: int, http: httpx.AsyncClient) -
     tool_started: dict[str, float] = {}
     tool_spans: list[tuple[float, float]] = []
     tool_durations: dict[str, float] = {}
+    streamed_calls: dict[str, dict[str, Any]] = {}
     responses: list[ModelResponse] = []
     state: dict[str, Any] = {}
     modes = ["custom", "values", "updates"]
@@ -320,9 +321,14 @@ async def run_case(case: dict[str, Any], number: int, http: httpx.AsyncClient) -
                         run.node_done_seconds[node] = round(now - started, 1)
                 elif chunk["type"] == "tool_call":
                     tool_started[chunk["id"]] = now
+                    streamed_calls[chunk["id"]] = {key: chunk[key] for key in ("tool", "id", "args")}
                 elif chunk["type"] == "tool_result" and chunk["id"] in tool_started:
                     tool_spans.append((tool_started[chunk["id"]], now))
                     tool_durations[chunk["id"]] = round(now - tool_started.pop(chunk["id"]), 1)
+                    streamed_calls[chunk["id"]] |= {
+                        "result": chunk["result"],
+                        "seconds": tool_durations[chunk["id"]],
+                    }
     except Exception as exc:  # Abbruch zählt als nicht bestanden, die übrigen Fälle laufen weiter
         run.error = f"{type(exc).__name__}: {exc}"
     run.seconds = round(time.perf_counter() - started, 1)
@@ -338,6 +344,9 @@ async def run_case(case: dict[str, Any], number: int, http: httpx.AsyncClient) -
     off_topic = prefetch is not None and prefetch.off_topic
     if output is None or not (state.get("new_history_json") or off_topic):
         run.error = run.error or state.get("error") or "Kein Ergebnis"
+        # Ohne Verlauf nur die gestreamten Aufrufe; einer ohne `result` lief beim Abbruch noch (meist die Ursache)
+        run.calls = list(streamed_calls.values())
+        run.tool_calls = dict(Counter(call["tool"] for call in run.calls))
         return run
     messages = ModelMessagesTypeAdapter.validate_python(state.get("new_history_json") or [])
     measure(run, messages)

@@ -14,7 +14,7 @@ from pydantic_ai import RunContext
 
 from app.agent.deps import AgentDeps
 from app.agent.plan_schema import AccommodationType
-from app.agent.tools.common import haversine_km, http_error_message, tool_error
+from app.agent.tools.common import haversine_km, http_error_message, response_json, tool_error
 from app.agent.tools.geocode import nominatim_search
 
 # (OSM-Key, OSM-Wert, zusätzliche Tag-Bedingungen)
@@ -182,7 +182,7 @@ async def query_overpass(
                     timeout=timeout,
                 )
                 response.raise_for_status()
-                data = response.json()
+                data = response_json(response)
                 if cache:
                     _cache[query] = data
                 return data

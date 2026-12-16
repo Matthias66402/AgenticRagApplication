@@ -43,6 +43,7 @@ from app.agent.planner import (
     check_route_wish,
     check_stage_distances,
     check_stays,
+    check_way_back_question,
     check_wild_camping_question,
     note_quiet_disabled,
     planner_agent,
@@ -937,6 +938,28 @@ def test_circumnavigation_question_goes_back_while_route_doubles() -> None:
     ctx.messages[0].parts[0].content = "Tageswanderung von Gmund nach Tegernsee"
     ctx.messages[-1].parts[0].content["round_trip"]["doubled_pct"] = 60
     check_circumnavigation_question(ctx, question)
+
+
+def test_way_back_question_goes_back_while_route_doubles() -> None:
+    """Abenteuer 210 in der Evaluation: 93 % doppelt, dann die Frage, ob verschiedene Wege gewünscht sind."""
+    question = ClarificationQuestion(question="Möchtest Du eine längere Rundtour mit verschiedenen Strecken?")
+
+    def context(message: str, doubled_pct: int = 93) -> Any:
+        ctx = quiet_context([message], {"transport": "cycling", "waypoints": []})
+        ctx.messages[-1].parts[0].content |= {"round_trip": {"doubled_km": 31.3, "doubled_pct": doubled_pct}}
+        return ctx
+
+    for wish in [
+        "Rundtour über Bad Zwischenahn, einen anderen Rückweg nehmen, ca. 60 km",
+        "Nach Bad Zwischenahn und auf anderem Weg zurück",
+        "Nach Bad Zwischenahn und zurück auf einer anderen Strecke",
+        "Nach Bad Zwischenahn, aber nicht die gleiche Strecke zurück",
+    ]:
+        with pytest.raises(ModelRetry, match="anderen Rückweg"):
+            check_way_back_question(context(wish), question)
+        check_way_back_question(context(wish, doubled_pct=5), question)  # Schleife passt: Rückfrage ist in Ordnung
+    for other in ["Nach Bad Zwischenahn und zurück", "Auf demselben Weg zurück", "Rückfahrt an einem anderen Tag"]:
+        check_way_back_question(context(other), question)
 
 
 def test_quiet_wish_requires_avoid_main_roads() -> None:

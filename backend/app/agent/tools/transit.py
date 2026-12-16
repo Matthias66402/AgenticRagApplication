@@ -9,7 +9,7 @@ import httpx
 from pydantic_ai import RunContext
 
 from app.agent.deps import AgentDeps
-from app.agent.tools.common import http_error_message, tool_error
+from app.agent.tools.common import http_error_message, response_json, tool_error
 
 MAX_WALK_SECONDS = 30 * 60  # Fußweg zur ersten bzw. von der letzten Haltestelle
 MIN_WALK_MINUTES = 3  # kürzere Fußwege innerhalb einer Station (Bahnsteigwechsel) nicht ausgeben
@@ -221,7 +221,7 @@ async def find_train_connections(
             settings.transit_api_url, params=params, headers={"User-Agent": settings.nominatim_user_agent}
         )
         response.raise_for_status()
-        itineraries = response.json().get("itineraries", [])
+        itineraries = response_json(response).get("itineraries", [])
     except httpx.HTTPError as exc:
         return tool_error(http_error_message("Transitous", exc))
 

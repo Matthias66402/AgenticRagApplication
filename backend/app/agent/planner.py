@@ -88,6 +88,12 @@ SAME_WAY_BACK = re.compile(
     r"|auf dem hinweg zurück|hin und zurück auf",
     re.IGNORECASE,
 )
+# Ausdrücklicher Wunsch nach einem anderen Rückweg ("einen anderen Rückweg nehmen", "auf anderem Weg zurück")
+OTHER_WAY_BACK = re.compile(
+    r"\bandere[nmrs]?\s+(rückweg|rückfahrt|rückroute|(weg|strecke|route)\s+zurück)"
+    r"|\bzurück\b[^.!?]{0,30}\bandere[nmrs]?\s+(weg|strecke|route)\b",
+    re.IGNORECASE,
+)
 # Verneinung kurz davor: "aber nicht die gleiche Strecke zurück", "ohne denselben Weg" (Abenteuer 227)
 NEGATION_BEFORE = re.compile(r"\b(nicht|kein\w*|ohne|statt|anstatt|anders als)\b[^.!?,]{0,20}$", re.IGNORECASE)
 # Gewünschte Tagesdistanz ("täglich zwischen 55 und 75 km", "Tagesetappen 60-75 km", "70 km pro Tag") bzw. feste Dauer
@@ -382,16 +388,26 @@ def user_mentions(ctx: RunContext[AgentDeps], pattern: re.Pattern[str]) -> bool:
     )
 
 
-def wants_same_way_back(ctx: RunContext[AgentDeps]) -> bool:
-    """Wünscht der Nutzer ausdrücklich denselben Weg zurück (nicht verneint wie "nicht die gleiche Strecke")?"""
-    return any(
-        not NEGATION_BEFORE.search(part.content[: match.start()])
+def same_way_back_negated(ctx: RunContext[AgentDeps]) -> list[bool]:
+    """Je Erwähnung desselben Rückwegs durch den Nutzer: verneint ("nicht die gleiche Strecke")?"""
+    return [
+        NEGATION_BEFORE.search(part.content[: match.start()]) is not None
         for message in ctx.messages
         if isinstance(message, ModelRequest)
         for part in message.parts
         if isinstance(part, UserPromptPart) and isinstance(part.content, str)
         for match in SAME_WAY_BACK.finditer(part.content)
-    )
+    ]
+
+
+def wants_same_way_back(ctx: RunContext[AgentDeps]) -> bool:
+    """Wünscht der Nutzer ausdrücklich denselben Weg zurück (nicht verneint)?"""
+    return not all(same_way_back_negated(ctx))
+
+
+def wants_other_way_back(ctx: RunContext[AgentDeps]) -> bool:
+    """Wünscht der Nutzer ausdrücklich einen anderen Rückweg?"""
+    return user_mentions(ctx, OTHER_WAY_BACK) or any(same_way_back_negated(ctx))
 
 
 def mentions_public_transport(ctx: RunContext[AgentDeps]) -> bool:
@@ -848,6 +864,31 @@ def check_round_trip(ctx: RunContext[AgentDeps], output: AdventurePlan) -> None:
         )
 
 
+def last_doubled_pct(ctx: RunContext[AgentDeps]) -> int:
+    """Doppelt gefahrener Anteil der zuletzt berechneten Route in Prozent; 0, wenn sie keine Rundtour ist."""
+    results = [r for r in route_results(ctx) if r.get("distance_km")]
+    loop = results[-1].get("round_trip") if results else None
+    return loop.get("doubled_pct", 0) if loop else 0
+
+
+def check_way_back_question(ctx: RunContext[AgentDeps], output: ClarificationQuestion) -> None:
+    """Anderer Rückweg gewünscht, letzte Route läuft großteils doppelt: neu routen statt nachzufragen.
+
+    Abenteuer 210 (Evaluation vom 16.12.2026): Zu "über Bad Zwischenahn, anderen Rückweg, ca. 60 km" berechnete
+    gpt-4.1-mini 34 km mit 93 % doppelter Strecke und fragte, ob es 60 km mit verschiedenen Wegen planen soll.
+    check_round_trip greift nur bei einem Plan.
+    """
+    if not wants_other_way_back(ctx) or wants_same_way_back(ctx) or output_rejected(ctx, "ask_user", ROUND_TRIP_HINT):
+        return
+    if (doubled_pct := last_doubled_pct(ctx)) >= 100 * LOOP_MAX_DOUBLED_SHARE:
+        raise ModelRetry(
+            f"{ROUND_TRIP_HINT} ({doubled_pct} %), obwohl der Nutzer einen anderen Rückweg wünscht. Frag nicht "
+            "danach, sondern route neu: Ergänze Zwischenorte, die seitlich versetzt liegen und mit dem gewünschten "
+            "Ort eine Schleife bilden (Koordinaten per `geocode`), bei einer Wunschlänge so weit entfernt, dass sie "
+            "etwa erreicht wird. Rufe `plan_route` damit auf und gib den Plan aus."
+        )
+
+
 def check_circumnavigation_question(ctx: RunContext[AgentDeps], output: ClarificationQuestion) -> None:
     """Umrundung gewünscht, letzte Route läuft großteils doppelt: neu routen statt den Nutzer wählen zu lassen.
 
@@ -857,11 +898,9 @@ def check_circumnavigation_question(ctx: RunContext[AgentDeps], output: Clarific
     """
     if not wants_circumnavigation(ctx) or output_rejected(ctx, "ask_user", ROUND_TRIP_HINT):
         return
-    results = [r for r in route_results(ctx) if r.get("distance_km")]
-    loop = results[-1].get("round_trip") if results else None
-    if loop and loop.get("doubled_pct", 0) >= 100 * LOOP_MAX_DOUBLED_SHARE:
+    if (doubled_pct := last_doubled_pct(ctx)) >= 100 * LOOP_MAX_DOUBLED_SHARE:
         raise ModelRetry(
-            f"{ROUND_TRIP_HINT} ({loop['doubled_pct']} %), obwohl der Nutzer eine Umrundung wünscht. Frag nicht "
+            f"{ROUND_TRIP_HINT} ({doubled_pct} %), obwohl der Nutzer eine Umrundung wünscht. Frag nicht "
             "danach, sondern route neu: `plan_route` mit `around` (Name des umrundeten Ziels) und Start = Ziel, "
             "dann gib den Plan aus. Eine Rückfrage zu Startzeit oder Länge erst, "
             "wenn die Umrundung ohne doppelte Abschnitte berechnet ist."
@@ -1067,6 +1106,7 @@ def validate_output(ctx: RunContext[AgentDeps], output: PlannerOutput) -> Planne
         check_duration_question(ctx, output)
         check_wild_camping_question(ctx, output)
         check_circumnavigation_question(ctx, output)
+        check_way_back_question(ctx, output)
     if isinstance(output, TextAnswer):
         check_answer_complete(output)
         check_no_plan_evasion(ctx)

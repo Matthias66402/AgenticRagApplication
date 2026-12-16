@@ -7,7 +7,7 @@ import httpx
 from pydantic_ai import RunContext
 
 from app.agent.deps import AgentDeps
-from app.agent.tools.common import http_error_message, tool_error
+from app.agent.tools.common import http_error_message, response_json, tool_error
 
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 
@@ -41,7 +41,7 @@ async def nominatim_search(ctx: RunContext[AgentDeps], params: dict[str, Any]) -
         headers={"User-Agent": ctx.deps.settings.nominatim_user_agent},
     )
     response.raise_for_status()
-    return response.json()
+    return response_json(response)
 
 
 def station_fallback(place_name: str) -> str | None:

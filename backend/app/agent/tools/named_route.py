@@ -28,7 +28,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.agent.deps import AgentDeps
 from app.agent.plan_schema import TransportMode
 from app.agent.tools.accommodation import query_overpass
-from app.agent.tools.common import haversine_km
+from app.agent.tools.common import haversine_km, response_json
 from app.models import LongDistanceRoute
 
 Point = tuple[float, float]  # (lat, lon)
@@ -363,7 +363,7 @@ async def waymarked_get(
 ) -> dict[str, Any]:
     response = await http.get(url, params=params, headers={"User-Agent": user_agent}, timeout=WAYMARKED_TIMEOUT_SECONDS)
     response.raise_for_status()
-    return response.json()
+    return response_json(response)
 
 
 async def waymarked_relation_ways(

@@ -130,6 +130,7 @@ Ein Plan wird nur angenommen, wenn er mehrere Prüfungen besteht. Sonst wirft de
 - Vor jedem Plan muss **eine Recherche in der Wissensbasis** (`research_knowledge`) stattgefunden haben. Das garantiert, dass RAG tatsächlich genutzt wird. Eine Recherche aus der Vorab-Phase des Graphen zählt, denn sie steht als Tool-Aufruf im Verlauf. Ältere Abenteuer mit eigenen `search_knowledge`-Aufrufen des Planers gelten ebenfalls.
 - Das **Startdatum** darf nicht in der Vergangenheit liegen.
 - Keine Etappe darf länger sein als das Limit der Fortbewegungsart (`MAX_STAGE_KM` in `plan_schema.py`, z. B. Wandern 35 km, Rad 160 km).
+- Wünscht der Nutzer einen **anderen Rückweg** und führt die zuletzt berechnete Rundtour überwiegend auf demselben Weg zurück, geht auch eine **Rückfrage** einmal zurück: Der Planer soll neu routen statt nachzufragen (`check_way_back_question`; bei „rund um X“ `check_circumnavigation_question`).
 - Eine mehrtägige **Hüttenwanderung** mit verschiedenem Start und Ziel muss über `plan_hut_tour` geplant sein (`check_hut_tour`).
 
 ### Modellwahl
@@ -270,7 +271,7 @@ Der komplette PydanticAI-Nachrichtenverlauf wird als `agent_history` am Abenteue
 
 ## Robustheit gegenüber externen Diensten
 
-Öffentliche Dienste fallen zeitweise aus. Jedes Tool hat deshalb eine Rückfallebene:
+Öffentliche Dienste fallen zeitweise aus. Jedes Tool hat deshalb eine Rückfallebene. Antwortet ein Dienst mit Status 200, aber ohne gültiges JSON (z. B. einer HTML-Wartungsseite), behandelt `response_json()` (`agent/tools/common.py`) das wie einen HTTP-Fehler; sonst bräche der ganze Planer-Lauf ab.
 
 | Tool | Strategie |
 |---|---|

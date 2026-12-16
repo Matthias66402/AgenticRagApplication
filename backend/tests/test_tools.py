@@ -150,6 +150,21 @@ def test_station_fallback_query() -> None:
 
 
 @respx.mock
+async def test_invalid_json_is_a_tool_error(ctx, monkeypatch) -> None:
+    """HTML mit Status 200 (z. B. Wartungsseite): Tool-Fehler statt Abbruch des Planer-Laufs."""
+    monkeypatch.setattr(geocode_module, "_cache", {})
+    respx.route().respond(html="<html>Wartung</html>")
+    results = [
+        await geocode(ctx, "Garmisch"),
+        await get_weather(ctx, 47.5, 11.1, TODAY),
+        await find_accommodation(ctx, 47.5, 11.1, AccommodationType.hut),
+        await find_train_connections(ctx, "A", 53.1, 8.2, "B", 52.4, 9.7, TODAY),
+    ]
+    for result in results:
+        assert isinstance(result, dict) and "unlesbare Antwort" in result["error"], result
+
+
+@respx.mock
 async def test_geocode_not_found(ctx) -> None:
     geocode_module._cache.clear()
     respx.get(geocode_module.NOMINATIM_URL).respond(json=[])
@@ -490,8 +505,9 @@ async def test_main_roads_reported_when_unavoidable(ctx) -> None:
 
 @respx.mock
 @pytest.mark.usefixtures("quiet_roads_enabled")
-async def test_avoid_main_roads_without_overpass_says_so(ctx) -> None:
-    respx.post(url__startswith="https://overpass").respond(status_code=504)
+@pytest.mark.parametrize("answer", [{"status_code": 504}, {"html": "<html>Überlastet</html>"}])
+async def test_avoid_main_roads_without_overpass_says_so(ctx, answer) -> None:
+    respx.post(url__startswith="https://overpass").respond(**answer)
     respx.get(BROUTER_URL).respond(json=BROUTER_OK)
     result = await plan_route(ctx, [START, END], TransportMode.cycling, avoid_main_roads=True)
     assert "main_roads" not in result

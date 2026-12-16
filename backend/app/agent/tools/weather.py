@@ -6,7 +6,7 @@ import httpx
 from pydantic_ai import RunContext
 
 from app.agent.deps import AgentDeps
-from app.agent.tools.common import http_error_message, tool_error
+from app.agent.tools.common import http_error_message, response_json, tool_error
 
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
@@ -28,7 +28,7 @@ WMO_CODES = {
 async def _fetch(http: httpx.AsyncClient, url: str, params: dict[str, Any]) -> dict[str, Any]:
     response = await http.get(url, params=params)
     response.raise_for_status()
-    return response.json()["daily"]
+    return response_json(response)["daily"]
 
 
 def _shift(d: dt.date, years: int) -> dt.date:

@@ -9,7 +9,21 @@ def tool_error(message: str) -> dict[str, Any]:
     return {"error": message}
 
 
+def response_json(response: httpx.Response) -> Any:
+    """JSON einer Antwort; ungültiges JSON (z. B. eine HTML-Fehlerseite mit Status 200) als `httpx.HTTPError`.
+
+    Der `JSONDecodeError` von `response.json()` ging an den `except httpx.HTTPError` der Tools vorbei und brach den
+    ganzen Planer-Lauf ab (Evaluation vom 16.12.2026).
+    """
+    try:
+        return response.json()
+    except ValueError as exc:
+        raise httpx.DecodingError("Antwort ist kein gültiges JSON", request=response.request) from exc
+
+
 def http_error_message(service: str, exc: Exception) -> str:
+    if isinstance(exc, httpx.DecodingError):
+        return f"{service} hat eine unlesbare Antwort geliefert. Später erneut versuchen oder ohne diese Daten planen."
     if isinstance(exc, httpx.TimeoutException):
         return f"{service} hat nicht rechtzeitig geantwortet. Später erneut versuchen oder ohne diese Daten planen."
     if isinstance(exc, httpx.HTTPStatusError):

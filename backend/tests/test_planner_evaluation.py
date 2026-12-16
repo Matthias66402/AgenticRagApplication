@@ -139,6 +139,26 @@ async def test_run_case_measures_planner_and_research() -> None:
     assert run.node_done_seconds["intake"] <= run.node_done_seconds["planner"] <= run.seconds
 
 
+async def test_aborted_run_keeps_tool_calls() -> None:
+    """Bricht ein Tool den Lauf ab, zeigt der Bericht die Aufrufe bis dahin; der abgebrochene hat kein Ergebnis."""
+
+    def crash(request: httpx.Request) -> httpx.Response:
+        raise RuntimeError("kaputt")
+
+    case = {"id": "t", "message": "Wanderung ab Garmisch morgen", "expected_output": "final_plan"}
+    model = scripted_model(
+        ("estimate_hiking_time", {"distance_km": 15, "ascent_m": 600}),
+        ("geocode", {"place_name": "Ort nur für den Abbruch-Test"}),
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(crash)) as http:
+        with planner_agent.override(model=model):
+            run = await run_case(case, 1, http)
+    assert run.error is not None and "kaputt" in run.error and not run.passed
+    assert [c["tool"] for c in run.calls] == ["estimate_hiking_time", "geocode"]
+    assert "result" in run.calls[0] and "result" not in run.calls[1]
+    assert run.tool_calls == {"estimate_hiking_time": 1, "geocode": 1}
+
+
 def test_tool_and_phase_times() -> None:
     run = CaseRun(id="t", run=1, seconds=30)
     run.calls = [
