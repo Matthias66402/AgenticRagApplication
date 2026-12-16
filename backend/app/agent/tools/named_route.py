@@ -10,14 +10,17 @@ Aus den Wegen entsteht ein Graph; zwischen den Wegpunkten wird der kürzeste Pfa
 Relation sind in OSM ungeordnet und enthalten Varianten; der Graph braucht keine Reihenfolge.
 """
 
+import functools
 import heapq
 import itertools
+import json
 import math
 import re
 import time
 import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -98,6 +101,44 @@ SNAP_POINT_MIN_KM = 0.2  # Einstiegspunkt auf dem Fernweg nur bei spürbarem Abs
 MAX_CANDIDATES = 15
 CACHE_SECONDS = 6 * 3600
 MAX_CACHED_GRAPHS = 8
+
+
+CATALOG_FILE = Path(__file__).parents[2] / "seed" / "long_distance_routes.json"
+
+
+@dataclass(frozen=True)
+class RouteEnd:
+    name: str
+    lat: float
+    lon: float
+
+    def __str__(self) -> str:
+        return f"{self.name} (lat {self.lat}, lon {self.lon})"
+
+
+@functools.cache
+def route_ends(name: str) -> tuple[RouteEnd, RouteEnd] | None:
+    """(Anfang, Ende) eines Fernwegs laut Katalogdatei, bei Flüssen von der Quelle zur Mündung; None ohne Angabe.
+
+    Von Hand gepflegt und nur bei Fernwegen, deren Verlauf im Katalog vollständig ist (nicht Elbe und Donau: Quelle
+    bzw. Mündung fehlen dort). Abenteuer 283/284: Geocoding fand für "Quelle Neckar" einen Ort im Bauland bzw. für
+    eine erfundene "Neckarquelle, Fischingen" nichts; das Modell riet dann Koordinaten im Odenwald.
+    """
+    for entry in json.loads(CATALOG_FILE.read_text(encoding="utf-8")):
+        if entry["name"] == name and "ends" in entry:
+            start, end = (RouteEnd(**e) for e in entry["ends"])
+            return start, end
+    return None
+
+
+def ends_advice(name: str) -> str:
+    """Endpunkte als Hinweis für den Agenten, z. B. in Tool-Fehlern; leer ohne Angabe im Katalog."""
+    if (ends := route_ends(name)) is None:
+        return ""
+    return (
+        f" „{name}“ verläuft von {ends[0]} bis {ends[1]}. Für die ganze Strecke rufe `plan_route` mit genau diesen "
+        "beiden Wegpunkten auf (Reihenfolge = Fahrtrichtung)."
+    )
 
 
 def normalize(text: str) -> str:
@@ -510,6 +551,8 @@ class Guide:
     detour_legs: list[str] = field(default_factory=list)
     # Teilstücke mit Lücken im Verlauf des Fernwegs, die frei geroutet überbrückt wurden, je ein Text
     gap_legs: list[str] = field(default_factory=list)
+    # 1-basierte Nummern der Wegpunkte, die für ihr Teilstück zu weit vom Fernweg liegen
+    far_waypoints: list[int] = field(default_factory=list)
 
 
 def partial_path(
@@ -553,6 +596,7 @@ def guide(graph: RouteGraph, waypoints: list[Point], direct_km: list[float] | No
     partial_legs = []
     detour_legs = []
     gap_legs: list[str] = []
+    far_waypoints: list[int] = []
     for leg, (a, b) in enumerate(itertools.pairwise(waypoints)):
         path = None
         straight = haversine_km(*a, *b)
@@ -572,6 +616,7 @@ def guide(graph: RouteGraph, waypoints: list[Point], direct_km: list[float] | No
                 f"Teilstück {leg + 1}: {path[1]:.0f} km auf dem Fernweg, dann direkt angebunden ({detached} entfernt)"
             )
         elif far:
+            far_waypoints += [int(number) for number in far]
             reasons.append(f"Teilstück {leg + 1}: Wegpunkt {' und '.join(far)} weiter als {radius:.0f} km vom Fernweg")
         else:
             long_connections += [
@@ -619,6 +664,25 @@ def guide(graph: RouteGraph, waypoints: list[Point], direct_km: list[float] | No
         partial_legs,
         detour_legs,
         gap_legs,
+        list(dict.fromkeys(far_waypoints)),
+    )
+
+
+def off_route_message(graph: RouteGraph, waypoints: list[Point], far: list[int]) -> str:
+    """Fehlertext, wenn die Route dem Fernweg nirgends folgen kann: Entfernung der Wegpunkte und wo er verläuft."""
+    name = ", ".join(graph.names)
+    distances = []
+    for number in far[:4]:
+        if nearest := graph.nearest(waypoints[number - 1]):
+            lat, lon = graph.coords[nearest[0]]
+            distances.append(
+                f"Wegpunkt {number} liegt {nearest[1]:.0f} km entfernt (nächster Punkt: lat {lat:.4f}, lon {lon:.4f})"
+            )
+    return (
+        f"Keine Route berechnet: Mit diesen Wegpunkten folgt sie „{name}“ an keiner Stelle. {'; '.join(distances)}."
+        + ends_advice(graph.names[0] if len(graph.names) == 1 else "")
+        + " Rate keine Koordinaten, sondern nimm genannte Orte per `geocode`. Nur wenn der Nutzer diesem Fernweg gar "
+        "nicht folgen will, route ohne route_name."
     )
 
 
@@ -642,6 +706,7 @@ async def catalog_overview(deps: AgentDeps) -> str:
         f"- {r.name} ({r.route_type})"
         + (f", auch: {', '.join(r.aliases)}" if r.aliases else "")
         + (f"; Verlauf: {r.course}" if r.course else "")
+        + (f"; Endpunkte: {ends[0]} → {ends[1]}" if (ends := route_ends(r.name)) else "")
         for r in rows
     )
 
@@ -713,6 +778,7 @@ async def load_route_graph(
         httpx.HTTPError: Weder Waymarked Trails noch Overpass erreichbar.
     """
     other_names: list[str] = []
+    catalog_name = ""
     if catalog := await catalog_graph(ctx, name, transport):
         graph, names = catalog
         if any(graph.snap(point) for point in waypoints):
@@ -721,6 +787,7 @@ async def load_route_graph(
         # 500 km entfernt; die Route folgte ihm "an keiner Stelle". Dort gilt derselbe Fernweg unter anderem Namen
         # (EuroVelo 10), daher live mit allen Namen des Eintrags suchen.
         other_names = [n for n in names if normalize(n) != normalize(name)]
+        catalog_name = names[0]
 
     bbox = search_bbox(waypoints)
     key = (normalize(name), transport, bbox)
@@ -733,7 +800,7 @@ async def load_route_graph(
     except (httpx.HTTPError, ValueError, KeyError):  # nicht erreichbar oder unerwartete Antwort
         graph = await overpass_graph(ctx, name, transport, waypoints, bbox, other_names)
     if isinstance(graph, str):
-        return graph
+        return graph + ends_advice(catalog_name)
     if len(_graphs) >= MAX_CACHED_GRAPHS:
         _graphs.pop(next(iter(_graphs)))
     _graphs[key] = (time.monotonic() + CACHE_SECONDS, graph)

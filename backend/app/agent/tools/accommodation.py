@@ -69,6 +69,12 @@ SHIFT_STAGE_HINT = (
     "Verschiebe das Etappenende entlang der Strecke (z. B. auf einen Checkpoint 10-25 km davor oder danach bzw. "
     "einen größeren Ort an der Strecke) und suche dort erneut, statt die Etappe ohne Unterkunft zu planen."
 )
+# Suchen mit gleichen Wünschen so nah an einer früheren Suche desselben Laufs beantwortet deren Ergebnis
+SAME_PLACE_KM = 1.0
+REPEATED_HINT = (
+    "Hier wurde in diesem Lauf schon gesucht, das Ergebnis ist unverändert. Nicht erneut abfragen, sondern mit den "
+    "gefundenen Unterkünften weiterplanen."
+)
 NOMINATIM_LIMIT = 40  # Nominatim sortiert nicht nach Entfernung → großzügig abfragen, selbst sortieren
 
 # Overpass (Ersatzquelle)
@@ -238,15 +244,25 @@ async def find_accommodation(
     """
     radius_km = max(0.5, min(radius_km, 30))
     types = list(dict.fromkeys([accommodation_type, *(fallback_types or [])]))
+    wish = (*types, radius_km)
+    for earlier, earlier_lat, earlier_lon, result in ctx.deps.accommodation_searches:
+        if earlier == wish and haversine_km(lat, lon, earlier_lat, earlier_lon) <= SAME_PLACE_KM:
+            return result | {"hint": REPEATED_HINT if result["results"] else f"{REPEATED_HINT} {SHIFT_STAGE_HINT}"}
     empty = []
     for current in types:
         result = await _find(ctx, lat, lon, current, radius_km)
-        if result.get("results") or "error" in result:
-            if empty and "error" not in result:
+        if "error" in result:
+            return result  # nicht merken, ein neuer Versuch kann gelingen
+        if result["results"]:
+            if empty:
                 result["note"] = f"Keine Unterkünfte vom Typ {', '.join(empty)} im Umkreis von {radius_km:g} km."
-            return result
+            break
         empty.append(current.value)
-    result["note"] = f"Keine Unterkünfte vom Typ {', '.join(empty)} im Umkreis von {radius_km:g} km. {SHIFT_STAGE_HINT}"
+    else:
+        result["note"] = (
+            f"Keine Unterkünfte vom Typ {', '.join(empty)} im Umkreis von {radius_km:g} km. {SHIFT_STAGE_HINT}"
+        )
+    ctx.deps.accommodation_searches.append((wish, lat, lon, result))
     return result
 
 

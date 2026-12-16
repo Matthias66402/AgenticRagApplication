@@ -137,12 +137,23 @@ def route_track(route_ids: list[str], deps: AgentDeps) -> list[list[float]]:
     return [point for rid in dict.fromkeys(route_ids) for point in deps.routes.get(rid, [])]
 
 
-def route_km(route_ids: list[str], deps: AgentDeps) -> float:
-    """Länge aus den Geometrien statt aus den Angaben des Modells; Lücken zwischen zwei Routen zählen nicht."""
+def route_km(route_ids: list[str], messages: list[ModelMessage], deps: AgentDeps) -> float:
+    """Länge laut Router, nicht laut Etappenwerten des Modells; Lücken zwischen zwei Routen zählen nicht.
+
+    Nur ohne Router-Ergebnis im Verlauf aus der Geometrie: Sie ist vereinfacht und daher etwas kürzer (eine Rundtour
+    mit 50,0 km fiel so durch die Untergrenze 50).
+    """
+    routed = {
+        result["route_id"]: result["distance_km"]
+        for tool_name in ("plan_route", "plan_hut_tour")
+        for result in tool_returns(messages, tool_name)
+        if isinstance(result, dict) and "route_id" in result and "distance_km" in result
+    }
     return sum(
-        haversine_km(*a[:2], *b[:2])
+        routed[rid]
+        if rid in routed
+        else sum(haversine_km(*a[:2], *b[:2]) for a, b in itertools.pairwise(deps.routes.get(rid, [])))
         for rid in dict.fromkeys(route_ids)
-        for a, b in itertools.pairwise(deps.routes.get(rid, []))
     )
 
 
@@ -195,7 +206,7 @@ def check_output(case: dict[str, Any], output: Any, messages: list[ModelMessage]
             }
             checks["named_route"] = any(route_id in along for route_id in output.route_ids)
         if limits := case.get("distance_km"):  # [min, max] der berechneten Route
-            checks["distance_km"] = limits[0] <= route_km(output.route_ids, deps) <= limits[1]
+            checks["distance_km"] = limits[0] <= route_km(output.route_ids, messages, deps) <= limits[1]
         if (max_share := case.get("max_doubled_share")) is not None:
             checks["doubled_share"] = loop_within(output.route_ids, deps, max_share)
         if case.get("journeys"):

@@ -94,6 +94,13 @@ def test_route_length() -> None:
     assert not check([50, 70], "out", "back")
     assert not check([1, 70])
 
+    # Der Wert des Routers gilt vor der (vereinfachten, etwas kürzeren) Geometrie
+    result = {"route_id": "out", "distance_km": 50.0}
+    routed = ModelRequest(parts=[ToolReturnPart("plan_route", result, tool_call_id="r")])
+    plan = AdventurePlan.model_validate(make_plan() | {"route_ids": ["out"]})
+    case = {"expected_output": "final_plan", "distance_km": [50, 70]}
+    assert check_output(case, plan, [routed], deps(routes))["distance_km"]
+
 
 def test_other_outputs() -> None:
     assert check_output({"expected_output": "ask_user"}, ClarificationQuestion(question="Wohin?"), [], deps()) == {

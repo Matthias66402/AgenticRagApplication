@@ -299,6 +299,7 @@ async def plan_hut_tour(
             break
         waypoints = [start, *(Coordinate(lat=h["lat"], lon=h["lon"]) for h in candidate), end]
         candidate_route = await plan_route(ctx, waypoints, TransportMode.hiking)
+        ctx.deps.route_calls -= 1  # interne Varianten zählen nicht zur Obergrenze des Modells
         drops = valley_drops(ctx.deps.routes.get(candidate_route.get("route_id", ""), []), waypoints)
         problems = leg_problems(waypoints, candidate_route, drops)
         attempts.append((attempt_score(problems, candidate_route), attempt, candidate, candidate_route, drops))

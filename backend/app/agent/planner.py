@@ -14,6 +14,7 @@ from pydantic_ai import (
     RunContext,
     Tool,
     ToolCallPart,
+    ToolDefinition,
     ToolOutput,
     ToolReturnPart,
     UserPromptPart,
@@ -44,14 +45,16 @@ from app.agent.tools.routing import (
     LOOP_MAX_DOUBLED_SHARE,
     MAIN_ROADS_DISABLED,
     QUIET_WORDS,
+    ROUTE_NAMED,
     doubled_km,
     estimate_hiking_time,
     is_loop,
     plan_route,
     wants_circumnavigation,
 )
+from app.agent.tools.stages import CALENDAR_DATE, FIXED_DURATION, RELATIVE_START, daily_distance, fixed_days, user_texts
 from app.agent.tools.sun import sun_times
-from app.agent.tools.transit import find_train_connections
+from app.agent.tools.transit import find_train_connections, wants_rail_only
 from app.agent.tools.weather import get_weather
 from app.config import get_settings
 
@@ -64,6 +67,14 @@ PUBLIC_TRANSPORT_WORDS = re.compile(
     r"\b(zug|züge[n]?|bahn|bahnhof|s-bahn|bus|busse[n]?|öpnv|nahverkehr|ice|ic|rb|re|regionalzug|regionalbahn"
     # Abenteuer 243: "mit öffentlichen Verkehrsmitteln nach Lembruch" galt nicht als Wunsch nach ÖPNV
     r"|öffentliche[nmrs]?\s+verkehrsmittel[n]?|öffis?|straßenbahn|tram)\b",
+    re.IGNORECASE,
+)
+
+# Weitere Wörter, die find_train_connections freischalten; weiter gefasst, damit eine Bahnanfrage nie ohne Tool dasteht
+TRAIN_SEARCH_WORDS = re.compile(
+    r"\b(bahn|zug|bus)-?(verbindung|fahrt|fahren|reise|anreise|abreise|rückfahrt|rückreise|ticket|auskunft|fahrplan"
+    r"|linie|halte)\w*|\b(hbf|\w*bahnhöfe?[ns]?|\w+bahnhof[s]?|(nacht|fern|regional)(zug|züge[n]?)|intercity|fahrplan"
+    r"|deutschlandticket|u-bahn|\w*verkehrsmittel[n]?|verbindung(en)?)\b",
     re.IGNORECASE,
 )
 
@@ -96,16 +107,15 @@ OTHER_WAY_BACK = re.compile(
 )
 # Verneinung kurz davor: "aber nicht die gleiche Strecke zurück", "ohne denselben Weg" (Abenteuer 227)
 NEGATION_BEFORE = re.compile(r"\b(nicht|kein\w*|ohne|statt|anstatt|anders als)\b[^.!?,]{0,20}$", re.IGNORECASE)
-# Gewünschte Tagesdistanz ("täglich zwischen 55 und 75 km", "Tagesetappen 60-75 km", "70 km pro Tag") bzw. feste Dauer
+# Gewünschte Tagesdistanz ("täglich zwischen 55 und 75 km", "Tagesetappen 60-75 km", "70 km pro Tag")
 DAILY_DISTANCE = re.compile(
     r"(täglich|tages\w*|pro tag|am tag|je tag)[^.!?]{0,40}?\d+\s*km|\d+\s*km[^.!?]{0,20}?(pro tag|am tag|täglich)",
     re.IGNORECASE,
 )
-FIXED_DURATION = re.compile(
-    r"\b(\d+|eine[nm]?|zwei|drei|vier|fünf|sechs|sieben|acht|neun|zehn|elf|zwölf|\w+zehn)\s*"
-    r"(tage?n?|übernachtungen|nächte|wochen?)\b",
-    re.IGNORECASE,
-)
+OVERNIGHT_WISH = re.compile(r"übernacht|nächte|mehrtägig|hotel|hostel|camping|zelt|hütte|biwak|shelter", re.IGNORECASE)
+# Bis zu dieser Strecke ist eine Tour ohne Angabe zur Dauer eine Tagestour (obere Richtwerte der Anweisungen)
+DAY_TRIP_KM = {"hiking": 25, "cycling": 100, "mtb": 60}
+DAY_TRIP_HINT = "Die Zeitangabe des Nutzers ist das Startdatum, keine Dauer"
 DURATION_QUESTION = re.compile(r"\btage?n?\b|dauer|etappe", re.IGNORECASE)
 # Anfang des Hinweises von check_duration_question, daran erkennbar, ob er in diesem Lauf schon kam
 DURATION_HINT = "Der Nutzer hat eine Tagesdistanz, aber keine Dauer vorgegeben"
@@ -124,6 +134,13 @@ ROUTE_DUPLICATE_SHARE = 0.5
 ROUTE_SHARE_SAMPLES = 200
 # Anfang des Hinweises von check_route_wish, daran erkennbar, ob er in diesem Lauf schon kam
 ROUTE_WISH_HINT = "Der Nutzer wünscht einen bestimmten Verlauf"
+# Ab diesem Anteil auf dem Fernweg gilt eine Route als passend (check_named_route_kept)
+NAMED_ROUTE_MIN_SHARE = 0.5
+TOUR_INCOMPLETE_HINT = "Die Etappen führen nicht bis zum Ziel"
+DESTINATION_TOLERANCE_KM = 15.0  # Unterkunft bzw. Bahnhof statt Ortsmitte
+STAGES_MIN_SHARE = 0.85  # so viel der Route müssen die Etappen abdecken
+DAILY_DISTANCE_HINT = "Etappen weit außerhalb der gewünschten Tagesdistanz"
+NAMED_ROUTE_KEPT_HINT = "Die Route des Plans verlässt den Fernweg"
 # Fortbewegungsarten, für die plan_route einem Fernweg folgen kann (app.agent.tools.named_route.ROUTE_TYPES)
 NAMED_ROUTE_TRANSPORT = {TransportMode.cycling, TransportMode.mtb, TransportMode.hiking}
 
@@ -223,7 +240,9 @@ Verbindung plus Puffer (Rad holen: 10 Minuten, zu Fuß: 5 Minuten).
 Wähle die Tools passend zur Anfrage. Nicht jedes Tool ist immer nötig. Rufe voneinander unabhängige Tools im
 selben Schritt gemeinsam auf statt nacheinander, z. B. `geocode` für alle Orte oder `get_weather` zusammen mit
 `plan_route`, `plan_hut_tour` bzw. `find_accommodation`: Das Wetter braucht nur Ort und Datum, nicht die Route.
-1. `geocode` für Start und Ziel (und ggf. Zwischenorte).
+1. `geocode` für Start und Ziel (und ggf. Zwischenorte). Möchte der Nutzer einen Fernweg ganz fahren bzw. "von der
+   Quelle bis zur Mündung", übernimm dessen Endpunkte samt Koordinaten aus der Liste der Fernwege unten, ohne
+   `geocode`. Rate nie Koordinaten.
 2. `plan_route` für die Gesamtstrecke. Bei mehrtägigen Touren die Strecke in sinnvolle Tagesetappen teilen.
    Richtwerte pro Tag: Wandern 10-25 km bzw. max. ~1200 Hm, Rad 40-100 km, MTB 25-60 km, Kanu 15-30 km,
    Auto max. ~500 km. Hat der Nutzer Tage bzw. Übernachtungen festgelegt, plane auch etwas längere Etappen ohne
@@ -254,6 +273,9 @@ selben Schritt gemeinsam auf statt nacheinander, z. B. `geocode` für alle Orte 
    entlang), ohne X zu queren. Rufe `plan_route` mit `around` = X und Start = Ziel auf, ohne selbst Zwischenorte zu
    raten (nur vom Nutzer genannte bzw. Etappenorte): Das Tool legt die Punkte an den Umriss und routet ohne Fähren.
    Ohne Umriss (Hinweis im Ergebnis) verteile die Zwischenorte rundherum, bei einem See auf alle Ufer.
+   Enthält das Ergebnis `suggested_stops` (der Nutzer hat eine Tagesdistanz genannt), übernimm genau diese
+   Aufteilung: eine Etappe je Eintrag, `find_accommodation` nur an diesen Punkten, alle im selben Schritt, nicht an
+   weiteren. Nur wo sich nichts findet, suche bei `earlier` bzw. `later`.
 3. Mehrtägig: `find_accommodation` nahe den Etappenenden mit der gewünschten Übernachtungsart (Ausweichwünsche wie
    "sonst Camping, sonst Hotel" als `fallback_types`, alle Etappenenden im selben Schritt). Findet sich an einem
    Etappenende nichts, verschiebe es (benachbarte Checkpoints bzw. Orte an der Strecke, Tagesdistanz beachten) und
@@ -289,7 +311,8 @@ selben Schritt gemeinsam auf statt nacheinander, z. B. `geocode` für alle Orte 
 6. Bei Wanderungen enthält `duration_hours` von `plan_route` bzw. `plan_hut_tour` schon die Gehzeit je Etappe
    (DAV-Formel); übernimm sie. `estimate_hiking_time` nur für Etappen ohne berechnete Route (Schätzung). Bei
    langen Etappen `sun_times`.
-7. Möchte der Nutzer mit Bahn bzw. öffentlichen Verkehrsmitteln an- oder abreisen, `find_train_connections`:
+7. Nur wenn der Nutzer ausdrücklich mit Bahn bzw. öffentlichen Verkehrsmitteln an- oder abreisen möchte (sonst
+   weder suchen noch erwähnen, auch nicht bei entferntem Wohnort; das Tool fehlt dann), `find_train_connections`:
    Anreise vom Wohn- bzw. Abfahrtsort zum Tourstart am ersten Tag (`arrive_by`, Ankunft mit genug Zeit für die
    erste Etappe), Rückreise vom Tourziel am letzten Tag (Abfahrt nach dem geschätzten Etappenende). Übernimm je eine
    passende Verbindung in `outbound_journey` bzw. `return_journey` und berücksichtige die Ankunftszeit bei der
@@ -415,6 +438,20 @@ def mentions_public_transport(ctx: RunContext[AgentDeps]) -> bool:
     return user_mentions(ctx, PUBLIC_TRANSPORT_WORDS)
 
 
+def wants_train_search(ctx: RunContext[AgentDeps]) -> bool:
+    """Nennt der Nutzer in diesem Abenteuer Bahn, Bus bzw. ÖPNV?"""
+    return user_mentions(ctx, PUBLIC_TRANSPORT_WORDS) or user_mentions(ctx, TRAIN_SEARCH_WORDS)
+
+
+async def offer_train_search(ctx: RunContext[AgentDeps], tool: ToolDefinition) -> ToolDefinition | None:
+    """`find_train_connections` nur auf ausdrücklichen Wunsch anbieten.
+
+    Abenteuer 292: Zur Neckar-Radtour ohne Wort zur Anreise suchte gpt-4.1-mini sechsmal Züge ab der Wohnadresse und
+    nahm sie in den Plan auf, obwohl die Anweisungen das nur auf Wunsch vorsehen.
+    """
+    return tool if wants_train_search(ctx) else None
+
+
 def check_default_transport(ctx: RunContext[AgentDeps], output: PlannerOutput) -> None:
     """Mit Standard-Fortbewegungsart im Profil wird ohne genanntes Verkehrsmittel weder danach gefragt noch nur eine
     Bahnauskunft gegeben (das Modell deutet z. B. "nach Hause fahren" sonst gern als Zugfahrt)."""
@@ -453,6 +490,38 @@ def check_duration_question(ctx: RunContext[AgentDeps], output: ClarificationQue
         f"{DURATION_HINT}: Die Tage ergeben sich aus der Strecke. Frage nicht nach der Dauer oder Etappenlänge, sondern "
         "wähle so viele Tage, dass die Etappen im gewünschten Bereich liegen (lieber einen Tag mehr als zu lange "
         "Etappen), und gib den Plan über `final_plan` aus."
+    )
+
+
+def check_day_trip_question(ctx: RunContext[AgentDeps], output: ClarificationQuestion) -> None:
+    """ "In acht Tagen" ist das Startdatum: bei einer an einem Tag machbaren Strecke nicht nach der Dauer fragen.
+
+    Evaluation vom 16.12.2026, "in acht Tagen eine Radtour von Oldenburg zum Zwischenahner Meer und zurück" (40 km):
+    gpt-4.1-mini fragte trotz Startdatum aus dem Intake, ob es die Tour auf acht Tage verteilen soll. Einmal pro Lauf.
+    """
+    if (
+        not DURATION_QUESTION.search(output.question)
+        or not current_user_mentions(ctx, RELATIVE_START)
+        or user_mentions(ctx, CALENDAR_DATE)
+        or user_mentions(ctx, OVERNIGHT_WISH)
+        or output_rejected(ctx, "ask_user", DAY_TRIP_HINT)
+    ):
+        return
+    if any(FIXED_DURATION.search(RELATIVE_START.sub("", text)) for text in user_texts(ctx.messages)):
+        return  # zusätzlich eine Dauer genannt ("in acht Tagen eine dreitägige Tour")
+    results = route_results(ctx, current_run(ctx))
+    transports = [
+        part.args_as_dict().get("transport")
+        for message in current_run(ctx)
+        if isinstance(message, ModelResponse)
+        for part in message.parts
+        if isinstance(part, ToolCallPart) and part.tool_name == "plan_route"
+    ]
+    if not results or results[-1].get("distance_km", math.inf) > DAY_TRIP_KM.get(transports[-1] or "", 0):
+        return
+    raise ModelRetry(
+        f"{DAY_TRIP_HINT}. Die Strecke ({results[-1]['distance_km']:g} km) ist an einem Tag machbar: Frage nicht nach "
+        "Dauer, Etappen oder Übernachtung, sondern gib eine Tagestour (duration_days 1) über `final_plan` aus."
     )
 
 
@@ -561,11 +630,12 @@ def check_egress(ctx: RunContext[AgentDeps], egress: EgressRoute, journey: Journ
         )
 
 
-def route_results(ctx: RunContext[AgentDeps]) -> list[dict[str, Any]]:
-    """Ergebnisse aller erfolgreichen `plan_route`-Aufrufe dieses Laufs, in Aufrufreihenfolge."""
+def route_results(ctx: RunContext[AgentDeps], messages: list[ModelMessage] | None = None) -> list[dict[str, Any]]:
+    """Ergebnisse aller erfolgreichen `plan_route`-Aufrufe in Aufrufreihenfolge, aus dem ganzen Verlauf oder nur aus
+    `messages` (z. B. current_run)."""
     return [
         part.content
-        for message in ctx.messages
+        for message in (ctx.messages if messages is None else messages)
         if isinstance(message, ModelRequest)
         for part in message.parts
         if isinstance(part, ToolReturnPart) and part.tool_name == "plan_route"
@@ -573,11 +643,40 @@ def route_results(ctx: RunContext[AgentDeps]) -> list[dict[str, Any]]:
     ]  # fmt: skip
 
 
+def follows_named_route(result: dict[str, Any]) -> bool:
+    """Liegt die berechnete Route überwiegend auf dem Fernweg?"""
+    return result.get("named_route", {}).get("on_route_km", 0) >= NAMED_ROUTE_MIN_SHARE * result.get("distance_km", 0)
+
+
+def check_named_route_kept(ctx: RunContext[AgentDeps], output: AdventurePlan) -> None:
+    """Wünscht der Nutzer einen Fernweg und liegt dafür eine passende Route vor, nutzt der Plan keine neuere ohne ihn.
+
+    Abenteuer 282: gpt-4.1-mini berechnete den Neckartal-Radweg (357 km) und danach mit den Etappenorten, aber ohne
+    route_name, 295 km abseits davon. check_named_route_used ließ das durch, weil die Route neuer war. Nur Routen
+    dieses Laufs: Später darf der Nutzer vom Fernweg abweichen. Der Hinweis kommt einmal je Lauf.
+    """
+    if not user_mentions(ctx, ROUTE_NAMED) or output_rejected(ctx, "final_plan", NAMED_ROUTE_KEPT_HINT):
+        return
+    results = route_results(ctx, current_run(ctx))
+    named = [r for r in results if "named_route" in r and follows_named_route(r)]
+    used = [r for r in results if r["route_id"] in output.route_ids]
+    if not named or not used or any("named_route" in r for r in used):
+        return
+    latest = named[-1]
+    name = ", ".join(latest["named_route"]["routes"])
+    raise ModelRetry(
+        f"{NAMED_ROUTE_KEPT_HINT} {name}, obwohl der Nutzer ihm folgen will. Rufe `plan_route` mit Start, Deinen "
+        f'Etappenorten bzw. Unterkünften und Ziel sowie route_name "{name}" auf und übernimm route_id und segments '
+        f"daraus, oder nimm die vorhandene Route {latest['route_id']} ({latest['distance_km']:g} km)."
+    )
+
+
 def check_named_route_used(ctx: RunContext[AgentDeps], output: AdventurePlan) -> None:
     """Wurde eine Route entlang eines Fernwegs berechnet, darf der Plan keine ältere Route ohne Fernweg nutzen.
 
     Sonst weicht das Modell gern auf eine kürzere Route ohne Fernweg aus, wenn die Strecke nicht in die Tage passt.
-    Eine ältere Route entlang des Fernwegs ist in Ordnung, z. B. mit besser passenden Etappen.
+    Eine ältere Route entlang des Fernwegs ist in Ordnung, z. B. mit besser passenden Etappen. Neuere Routen ohne
+    Fernweg prüft check_named_route_kept.
     """
     results = route_results(ctx)
     order = {result["route_id"]: index for index, result in enumerate(results)}
@@ -966,6 +1065,71 @@ def check_stage_distances(output: AdventurePlan) -> None:
         )
 
 
+def check_tour_complete(ctx: RunContext[AgentDeps], output: AdventurePlan) -> None:
+    """Die Etappen führen bis zum Ziel.
+
+    Abenteuer 292: Route Schwenningen → Mannheim mit 391 km, die sieben Etappen endeten nach 281 km in Gundelsheim.
+    Fehlende Strecke bei richtigem Ziel wird einmal je Lauf gemeldet (Routen können Varianten enthalten).
+    """
+    if output.transport == TransportMode.public_transport:
+        return
+    last = output.stages[-1]
+    gap = haversine_km(last.end.lat, last.end.lon, output.destination.lat, output.destination.lon)
+    lengths = {r["route_id"]: r.get("distance_km", 0) for r in route_results(ctx)}
+    routed = sum(lengths.get(route_id, 0) for route_id in dict.fromkeys(output.route_ids))
+    planned = sum(stage.distance_km for stage in output.stages)
+    missing = planned < STAGES_MIN_SHARE * routed and not output_rejected(ctx, "final_plan", TOUR_INCOMPLETE_HINT)
+    if gap <= DESTINATION_TOLERANCE_KM and not missing:
+        return
+    raise ModelRetry(
+        f"{TOUR_INCOMPLETE_HINT}: Tag {last.day} endet in {last.end.name}, {gap:.0f} km Luftlinie vor dem Ziel "
+        f"{output.destination.name}; die Etappen ergeben {planned:.0f} km, die Route {routed:.0f} km. Jedes "
+        "Teilstück (`segments`) der Route gehört in genau eine Etappe. Ergänze die fehlenden Etappen bis zum Ziel "
+        "(`duration_days` und Daten anpassen)."
+    )
+
+
+def check_daily_distance(ctx: RunContext[AgentDeps], output: AdventurePlan) -> None:
+    """Etappen liegen etwa bei der gewünschten Tagesdistanz; einmal je Lauf zurück.
+
+    Abenteuer 285: 36 / 36 / 97 / 91 / 101 km statt "täglich 65 - 75km". Die letzte Etappe darf kürzer sein. Ändert
+    der Nutzer einen fertigen Plan ("Tag 2 kürzer"), gilt die frühere Tagesdistanz nicht mehr streng.
+    """
+    wish = daily_distance(current_run(ctx))
+    earlier = ctx.messages[: len(ctx.messages) - len(current_run(ctx))]
+    had_plan = any(
+        isinstance(part, ToolCallPart) and part.tool_name == "final_plan"
+        for message in earlier
+        if isinstance(message, ModelResponse)
+        for part in message.parts
+    )
+    if wish is None and not had_plan:
+        wish = daily_distance(ctx.messages)
+    if wish is None or len(output.stages) < 2 or output_rejected(ctx, "final_plan", DAILY_DISTANCE_HINT):
+        return
+    total = sum(stage.distance_km for stage in output.stages)
+    days = fixed_days(ctx.messages)
+    if days and not wish.shortest <= total / days <= wish.longest:
+        return  # feste Dauer und Tagesdistanz passen nicht zusammen
+    wrong = [
+        f"Tag {stage.day} ({stage.distance_km:g} km)"
+        for stage in output.stages
+        if stage.distance_km > wish.longest or (stage.distance_km < wish.shortest and stage is not output.stages[-1])
+    ]
+    if not wrong:
+        return
+    stops = next((r["suggested_stops"] for r in reversed(route_results(ctx)) if r.get("suggested_stops")), [])
+    advice = "; ".join(f"Tag {s['day']} bei km {s['km']} (lat {s['lat']}, lon {s['lon']})" for s in stops)
+    raise ModelRetry(
+        f"{DAILY_DISTANCE_HINT}: {', '.join(wrong)}; gewünscht sind {wish}. "
+        + (f"Nimm diese Etappenenden: {advice}. " if advice else "Teile die Strecke gleichmäßig auf. ")
+        + "Wähle je Etappenende genau eine Unterkunft in der Nähe (schon gefundene weiterverwenden, sonst "
+        "`find_accommodation`), rufe `plan_route` mit Start, diesen Unterkünften und Ziel auf (gleicher route_name) und "
+        "übernimm je Teilstück eine Etappe. Geht es an einer Stelle nicht besser, nenne die Abweichung in den "
+        "Notizen und in der Zusammenfassung; der Plan wird dann angenommen."
+    )
+
+
 def check_stays(ctx: RunContext[AgentDeps], output: AdventurePlan) -> None:
     """Jede Etappe vor dem letzten Tag endet an einer Unterkunft bzw. einem realen Ort.
 
@@ -1080,6 +1244,20 @@ def check_start_date(ctx: RunContext[AgentDeps], output: AdventurePlan) -> None:
 
 
 def check_journeys_searched(ctx: RunContext[AgentDeps], output: AdventurePlan) -> None:
+    if (output.outbound_journey or output.return_journey) and not wants_train_search(ctx):
+        raise ModelRetry(
+            "Der Nutzer hat keine An- oder Rückreise mit Bahn bzw. Bus gewünscht. Lass outbound_journey und "
+            "return_journey leer und erwähne keine Verbindungen."
+        )
+    journeys = [j for j in (output.outbound_journey, output.return_journey) if j]
+    if wants_rail_only(ctx.messages) and (
+        buses := [leg.line for journey in journeys for leg in journey.legs if leg.line.startswith("Bus")]
+    ):
+        raise ModelRetry(
+            f"Der Nutzer möchte nur mit der Bahn fahren, die Verbindung enthält aber {', '.join(buses)}. Suche mit "
+            "`find_train_connections` erneut (ohne Bus, ggf. andere Uhrzeit oder nächster Bahnhof) oder lass das "
+            "Feld leer und erkläre es in den Notizen."
+        )
     if (output.outbound_journey or output.return_journey) and not used_tool(ctx, "find_train_connections"):
         raise ModelRetry(
             "An- und Rückreise nur mit Verbindungen aus `find_train_connections` angeben. "
@@ -1104,6 +1282,7 @@ def validate_output(ctx: RunContext[AgentDeps], output: PlannerOutput) -> Planne
         check_quiet_wish(ctx, output)
     if isinstance(output, ClarificationQuestion):
         check_duration_question(ctx, output)
+        check_day_trip_question(ctx, output)
         check_wild_camping_question(ctx, output)
         check_circumnavigation_question(ctx, output)
         check_way_back_question(ctx, output)
@@ -1120,6 +1299,7 @@ def validate_output(ctx: RunContext[AgentDeps], output: PlannerOutput) -> Planne
     check_start_date(ctx, output)
     check_weather(history_json, output)
     check_named_route_used(ctx, output)
+    check_named_route_kept(ctx, output)
     check_hut_tour(ctx, output)
     check_route_wish(ctx, output)
     check_quiet_wish(ctx, output)
@@ -1135,6 +1315,8 @@ def validate_output(ctx: RunContext[AgentDeps], output: PlannerOutput) -> Planne
         }
     )
     check_stage_distances(output)
+    check_tour_complete(ctx, output)
+    check_daily_distance(ctx, output)
     check_stays(ctx, output)
     output = check_blocked_sections(ctx, output)
     check_stage_limit(output)
@@ -1188,7 +1370,7 @@ def build_agent() -> Agent[AgentDeps, PlannerOutput]:
             Tool(plan_hut_tour),
             Tool(research_knowledge),
             Tool(sun_times),
-            Tool(find_train_connections),
+            Tool(find_train_connections, prepare=offer_train_search),
         ],
         retries=3,
         defer_model_check=True,

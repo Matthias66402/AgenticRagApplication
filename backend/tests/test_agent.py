@@ -35,8 +35,10 @@ from app.agent.planner import (
     ROUTE_WORDS,
     check_blocked_sections,
     check_circumnavigation_question,
+    check_day_trip_question,
     check_duplicate_routes,
     check_duration_question,
+    check_named_route_kept,
     check_no_plan_evasion,
     check_quiet_wish,
     check_round_trip,
@@ -48,6 +50,7 @@ from app.agent.planner import (
     note_quiet_disabled,
     planner_agent,
     quiet_route_ids,
+    wants_train_search,
 )
 from app.agent.rate_limit import RateLimitedModel, RequestBudget
 from app.agent.research import research_agent
@@ -260,6 +263,39 @@ def test_public_transport_words() -> None:
     assert not PUBLIC_TRANSPORT_WORDS.search("auf der Fahrbahn fahren")
 
 
+@pytest.mark.parametrize(
+    ("message", "wanted"),
+    [
+        ("Neckar-Radtour von der Quelle bis zur Mündung, Campingplätze, sonst Hostels", False),
+        ("Auf dem Bahntrassenradweg nach Bremen", False),
+        ("Radtour nach Cuxhaven, mit der Bahn zurück", True),
+        ("Zeig mir Zugverbindungen von Leer nach Bremen", True),
+        ("Anreise per Bahnfahrt ab Oldenburg Hbf", True),
+        ("Wann fährt ein Bus nach Dangast?", True),
+        ("vom Hauptbahnhof Augsburg nach Ulm", True),
+    ],
+)
+async def test_train_search_only_on_request(
+    client: httpx.AsyncClient, user_headers: dict[str, str], message: str, wanted: bool
+) -> None:
+    """Abenteuer 292: Zugverbindungen im Plan, obwohl der Nutzer keine wollte. Das Tool fehlt dem Modell dann."""
+    adventure = (await client.post("/api/adventures", headers=user_headers, json={})).json()
+    offered: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        offered.extend(tool.name for tool in info.function_tools)
+        yield {0: DeltaToolCall(name="ask_user", json_args=json.dumps({"question": "Wann?"}), tool_call_id="a")}
+
+    with planner_agent.override(model=FunctionModel(stream_function=stream)):
+        await client.post(f"/api/chat/{adventure['id']}", headers=user_headers, json={"message": message})
+        assert ("find_train_connections" in offered) is wanted and "plan_route" in offered
+        # Eine spätere Nachricht schaltet das Tool frei
+        offered.clear()
+        await client.post(f"/api/chat/{adventure['id']}", headers=user_headers, json={"message": "Zurück per Bahn"})
+        assert "find_train_connections" in offered
+    assert wants_train_search(SimpleNamespace(messages=[ModelRequest(parts=[UserPromptPart(message)])])) is wanted
+
+
 async def test_plan_transport_differs_from_research(client: httpx.AsyncClient, user_headers: dict[str, str]) -> None:
     """Recherche für hiking, Plan mit public_transport: Der Hinweis nennt beide statt nur "recherchiere".
 
@@ -344,7 +380,9 @@ async def test_journey_only_from_train_connections(client: httpx.AsyncClient, us
     )
     with planner_agent.override(model=model):
         response = await client.post(
-            f"/api/chat/{adventure['id']}", headers=user_headers, json={"message": "Wanderung, Anreise ab München"}
+            f"/api/chat/{adventure['id']}",
+            headers=user_headers,
+            json={"message": "Wanderung, Anreise mit der Bahn ab München"},
         )
     events = parse_sse(response.text)
     assert events[-2]["type"] == "plan", events
@@ -384,7 +422,7 @@ async def test_plan_links_bahn_search_without_timetable(
     # Abfrage, dann Rückfrage; der Plan folgt erst mit der nächsten Nachricht ohne neue Abfrage
     outside = route | {"date": (start + dt.timedelta(days=30)).isoformat()}  # gehört nicht zur Tour
     await send(
-        "Anreise ab München",
+        "Anreise mit der Bahn ab München",
         ("find_train_connections", route | {"date": start.isoformat(), "time": "06:00"}),
         ("find_train_connections", outside),
         ("ask_user", {"question": "Wie lange?"}),
@@ -775,7 +813,7 @@ async def test_plan_uses_route_from_run_with_question(client: httpx.AsyncClient,
         lambda _: ("research_knowledge", RESEARCH),
         lambda _: WEATHER,
         # Dieselbe Route je Tag genannt → nur einmal im Plan, sonst erscheint das Höhenprofil doppelt
-        lambda messages: ("final_plan", make_plan() | {"route_ids": [route_id(messages)] * 2}),
+        lambda messages: ("final_plan", make_plan(22.3) | {"route_ids": [route_id(messages)] * 2}),
     ]
     calls = iter(steps)
     with planner_agent.override(model=streaming_model(lambda messages: next(calls)(messages))):
@@ -815,7 +853,7 @@ async def test_plan_must_use_route_along_long_distance_route(
         retries.extend(
             feedback for message in messages for part in message.parts if (feedback := retry_feedback(part)) is not None
         )
-        return "final_plan", make_plan() | {"transport": "cycling", "route_ids": [route_ids[route_id]]}
+        return "final_plan", make_plan(22.3) | {"transport": "cycling", "route_ids": [route_ids[route_id]]}
 
     steps: list[Callable[[list[ModelMessage]], Step]] = [
         lambda _: ("plan_route", {"waypoints": waypoints, "transport": "cycling"}),
@@ -835,6 +873,42 @@ async def test_plan_must_use_route_along_long_distance_route(
     assert parse_sse(response.text)[-2]["plan"]["route_ids"] == [route_ids[1]]
     assert any("Route ohne Fernweg statt der Route entlang Testweg" in text for text in retries), retries
     assert len(retries) == 1
+
+
+def test_plan_keeps_named_route_over_newer_route_without_it() -> None:
+    """Abenteuer 282: erst 357 km auf dem Neckartal-Radweg, dann 295 km ohne route_name; der Plan nahm die zweite."""
+
+    def context(message: str, on_route_km: float = 354.6) -> SimpleNamespace:
+        results = [
+            {"route_id": "r-named", "distance_km": 356.6,
+             "named_route": {"routes": ["Neckartal-Radweg"], "on_route_km": on_route_km}},
+            {"route_id": "r-free", "distance_km": 295.1},
+        ]  # fmt: skip
+        return SimpleNamespace(messages=[
+            ModelRequest(parts=[UserPromptPart(content=message)]),
+            *(ModelRequest(parts=[ToolReturnPart("plan_route", r, tool_call_id=r["route_id"])]) for r in results),
+        ])  # fmt: skip
+
+    def plan(*route_ids: str) -> AdventurePlan:
+        return AdventurePlan.model_validate(make_plan() | {"transport": "cycling", "route_ids": list(route_ids)})
+
+    wish = "Auf dem Neckarradweg von der Quelle bis zur Mündung"
+    with pytest.raises(ModelRetry, match='route_name "Neckartal-Radweg"') as retry:
+        check_named_route_kept(context(wish), plan("r-free"))
+    check_named_route_kept(context(wish), plan("r-named"))
+    check_named_route_kept(context(wish), plan("r-named", "r-free"))  # z. B. Rückweg abseits
+    check_named_route_kept(context(wish, on_route_km=20), plan("r-free"))  # Fernweg passte nicht
+    check_named_route_kept(context("Von Schwenningen nach Mannheim"), plan("r-free"))  # kein Fernweg gewünscht
+    # Früherer Lauf: Danach darf der Nutzer abweichen
+    later = context(wish)
+    later.messages.insert(2, ModelRequest(parts=[UserPromptPart(content="Lieber direkt")]))
+    check_named_route_kept(later, plan("r-free"))
+    # Nur ein Hinweis je Lauf
+    hinted = context(wish)
+    hinted.messages.append(
+        ModelRequest(parts=[ToolReturnPart("final_plan", str(retry.value), tool_call_id="f", outcome="retried")])
+    )
+    check_named_route_kept(hinted, plan("r-free"))
 
 
 async def test_plan_needs_weather_summary(client: httpx.AsyncClient, user_headers: dict[str, str]) -> None:
@@ -1048,6 +1122,51 @@ def test_no_duration_question_with_daily_distance() -> None:
     check_duration_question(quiet_context([wish], route), other)
     assert DAILY_DISTANCE.search("Täglich möchte ich zwischen 55 und 75km fahren")
     assert DAILY_DISTANCE.search("etwa 70 km pro Tag") and not FIXED_DURATION.search("ab 15.07.2027 mehrtägig")
+
+
+@pytest.mark.parametrize(
+    ("text", "fixed"),
+    [
+        ("eine 10-Tägige Tour richtung Osten", True),
+        ("eine zehntägige Tour", True),
+        ("dreitägig wandern", True),
+        ("eine 10-Tage-Tour", True),
+        ("eine 3-Tagestour", True),
+        ("10 Tage", True),
+        ("eine mehrtägige Tour", False),
+        ("ganztägig geöffnet", False),
+        ("eine Tagesdistanz von 70 km", False),
+        ("Tagesetappen 60-75 km", False),
+    ],
+)
+def test_fixed_duration(text: str, fixed: bool) -> None:
+    assert bool(FIXED_DURATION.search(text)) is fixed
+
+
+def test_relative_start_is_no_duration() -> None:
+    """ "In acht Tagen" ist das Startdatum; die Rückfrage nach der Dauer geht bei kurzer Strecke einmal zurück."""
+    wish = "Ich möchte in acht Tagen eine Radtour von Oldenburg zum Zwischenahner Meer und zurück machen."
+    question = ClarificationQuestion(question="Möchtest du die Tour auf mehrere Tage verteilen?")
+    route = {"transport": "cycling"}  # quiet_context: 61,2 km
+    ctx = quiet_context([wish], route)
+    with pytest.raises(ModelRetry, match="Startdatum, keine Dauer") as hint:
+        check_day_trip_question(ctx, question)
+    ctx.messages.append(ModelRequest(parts=[
+        ToolReturnPart(tool_name="ask_user", content=str(hint.value), tool_call_id="c9", outcome="retried"),
+    ]))  # fmt: skip
+    check_day_trip_question(ctx, question)  # einmal pro Lauf
+
+    check_day_trip_question(quiet_context([wish]), question)  # noch keine Route
+    check_day_trip_question(quiet_context([wish], {"transport": "hiking"}), question)  # 61 km zu Fuß
+    for other in (
+        "In acht Tagen eine dreitägige Radtour",
+        "In acht Tagen eine Radtour mit Übernachtung",
+        "Ab dem 3.5. in acht Tagen nach Bremen radeln",  # mit Datum ist es die Dauer
+        "Eine Radtour nach Bad Zwischenahn",
+    ):
+        check_day_trip_question(quiet_context([other], route), question)
+    when = ClarificationQuestion(question="Wo möchtest du starten?")
+    check_day_trip_question(quiet_context([wish], route), when)
 
 
 def test_main_road_wish_is_no_route_wish() -> None:

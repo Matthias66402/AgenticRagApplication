@@ -18,7 +18,19 @@ from app.agent.plan_schema import TransportMode
 from app.agent.tools import quiet_roads
 from app.agent.tools.around import MAX_STOP_KM, find_outline, merge_segments, plan_around
 from app.agent.tools.common import haversine_km, http_error_message, tool_error
-from app.agent.tools.named_route import ROUTE_TYPES, Guide, RouteGraph, guide, load_route_graph, merge_graphs
+from app.agent.tools.named_route import (
+    MAX_SNAP_KM,
+    ROUTE_TYPES,
+    Guide,
+    RouteGraph,
+    ends_advice,
+    guide,
+    load_route_graph,
+    merge_graphs,
+    off_route_message,
+    route_ends,
+)
+from app.agent.tools.stages import daily_distance, fixed_days, suggested_stops
 
 ORS_URL = "https://api.heigit.org/openrouteservice/v2/directions/{profile}/geojson"
 BROUTER_URL = "https://brouter.de/brouter"
@@ -433,6 +445,43 @@ def user_named_route(ctx: RunContext[AgentDeps]) -> bool:
     return _user_says(ctx, ROUTE_NAMED)
 
 
+# "Von der Quelle bis zur Mündung", "der gesamte Neckarradweg", "von Anfang bis Ende": der ganze Fernweg
+WHOLE_ROUTE = re.compile(
+    r"\b\w*quelle\b[^.!?]*\b\w*mündung\b|\b\w*mündung\b[^.!?]*\b\w*quelle\b|\bvon anfang bis ende\b"
+    r"|\b(ganze|gesamte|komplette|vollständige)[nr]?\s+([\w-]+\s+)?[\w-]*(radweg|fernweg|wanderweg|rennsteig)\b",
+    re.IGNORECASE,
+)
+
+# So viele `plan_route`-Aufrufe je Lauf, danach nur noch ein Fehler. 99 % der gespeicherten Läufe brauchten höchstens
+# 5; Abenteuer 284 suchte nach sieben Routen quer durch den Schwarzwald weiter, bis das Anfragelimit griff.
+MAX_ROUTE_CALLS = 8
+
+
+def wants_whole_route(ctx: RunContext[AgentDeps]) -> bool:
+    """Wünscht die aktuelle Nachricht den ganzen Fernweg? Frühere zählen nicht ("jetzt doch nur bis Heilbronn")."""
+    prompts = [
+        part.content
+        for message in getattr(ctx, "messages", None) or []
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+    ]
+    return bool(prompts) and WHOLE_ROUTE.search(prompts[-1]) is not None
+
+
+def misses_route_ends(graph: RouteGraph, waypoints: list[Coordinate]) -> bool:
+    """Beginnt bzw. endet die Route nicht an den Endpunkten des Fernwegs (Richtung egal)? Ohne Angabe im Katalog False."""
+    ends = route_ends(graph.names[0]) if len(graph.names) == 1 and graph.source == "catalog" else None
+    if ends is None:
+        return False
+
+    def close(waypoint: Coordinate, index: int) -> bool:
+        return haversine_km(waypoint.lat, waypoint.lon, ends[index].lat, ends[index].lon) <= MAX_SNAP_KM
+
+    first, last = waypoints[0], waypoints[-1]
+    return not ((close(first, 0) and close(last, 1)) or (close(first, 1) and close(last, 0)))
+
+
 def wants_circumnavigation(ctx: RunContext[AgentDeps]) -> bool:
     """Soll die Tour etwas umrunden ("rund um den Tegernsee")? Dann ohne Fähren routen.
 
@@ -705,6 +754,8 @@ async def plan_route(
         checkpoints: Punkte entlang der Route mit Kilometerstand für die Wahl der Etappenorte, blocked_sections:
         Abschnitte, auf denen der Fernweg laut Kartendaten nicht befahrbar ist und die Route ihn umfährt);
         mit avoid_main_roads zusätzlich main_roads (km auf bzw. neben Hauptstraßen vorher/nachher, größte Abschnitte);
+        hat der Nutzer eine Tagesdistanz genannt, statt checkpoints suggested_stops: ein Etappenende je Tag (ohne Ziel)
+        mit Ausweichpunkten earlier und later;
         bei Rundtouren (Start = Ziel, mit Zwischenorten) round_trip (km bzw. % hin und zurück auf derselben Strecke);
         mit around (bzw. erkannter Umrundung) around (Umriss, Länge, Zahl der Punkte, weggelassene Zwischenorte).
     """
@@ -712,12 +763,20 @@ async def plan_route(
         return tool_error("Mindestens Start und Ziel als Wegpunkte angeben.")
     if len(waypoints) > 25:
         return tool_error("Maximal 25 Wegpunkte pro Anfrage.")
+    ctx.deps.route_calls += 1
+    if ctx.deps.route_calls > MAX_ROUTE_CALLS:
+        return tool_error(
+            f"Schon {MAX_ROUTE_CALLS} Routen in diesem Lauf angefragt, es wird keine weitere berechnet. Gib den Plan "
+            "jetzt mit der am besten passenden berechneten Route aus (deren route_id und segments) und nenne "
+            "Abweichungen vom Wunsch in den Notizen. Passt keine, frage den Nutzer mit `ask_user`."
+        )
     chain = ROUTING_CHAIN.get(transport)
     if chain is None:
         return _estimate(waypoints, transport, f"Für '{transport.value}' gibt es kein Straßen-/Wegerouting.")
     if not ctx.deps.settings.ors_api_key:
         chain = [(provider, profile) for provider, profile in chain if provider != "ors"]
 
+    wish = daily_distance(getattr(ctx, "messages", None)) if transport in ROUTE_TYPES else None
     route: RouteData | None = None
     label = ""
     problems: list[str] = []
@@ -812,6 +871,15 @@ async def plan_route(
         if graph is None:
             notes.append("Normal geroutet.")
         else:
+            if (
+                not ctx.deps.route_ends_hinted and ctx.deps.named_route is None and not is_round
+                and wants_whole_route(ctx) and misses_route_ends(graph, waypoints)
+            ):  # fmt: skip
+                ctx.deps.route_ends_hinted = True
+                return tool_error(
+                    "Keine Route berechnet: Der Nutzer möchte den ganzen Fernweg, Start bzw. Ziel liegen aber nicht "
+                    f"an dessen Enden.{ends_advice(graph.names[0])}"
+                )
             # BRouter zuerst: viele Teilanfragen, ORS hat ein knappes Tageskontingent
             guided_chain = sorted(chain, key=lambda entry: entry[0] != "brouter")
             direct_km = None
@@ -823,6 +891,10 @@ async def plan_route(
                 if direct[0] is not None and len(direct[0].segments) == len(waypoints) - 1:
                     direct_km = [segment.get("distance", 0) / 1000 for segment in direct[0].segments]
             route_guide = guide(graph, points, direct_km)
+            if route_guide.far_waypoints and len(route_guide.off_route_legs) == len(points) - 1:
+                # Früher nur ein Hinweis an der frei gerouteten Strecke: gpt-4.1-mini plante trotzdem damit (Abenteuer
+                # 283) oder riet immer neue Wegpunkte (284)
+                return tool_error(off_route_message(graph, points, route_guide.far_waypoints))
             route, label, problems, blocked = await _route_guided(ctx, guided_chain, route_guide, waypoints, notes)
             if route is None:
                 notes.append(f"Routing entlang „{route_name}“ fehlgeschlagen – normal geroutet.")
@@ -864,7 +936,7 @@ async def plan_route(
                         "geroutet. Endet der Fernweg dort, geht es eventuell unter anderem Namen weiter: dann beide "
                         "Namen mit Komma in route_name angeben."
                     )
-                if route_guide.off_route_legs and on_route_km == 0:
+                if route_guide.off_route_legs and on_route_km == 0:  # z. B. keine Verbindung auf dem Fernweg
                     notes.append(
                         "Die Route folgt dem Fernweg an keiner Stelle; beschreibe sie im Plan nicht als dessen Verlauf."
                     )
@@ -880,7 +952,15 @@ async def plan_route(
                            "Fernweg wählen. Die Route liegt überwiegend abseits, daher keine checkpoints.")
                     )  # fmt: skip
                 if mostly_on_route:
-                    named_route["checkpoints"] = checkpoints(route.geometry, transport)
+                    ctx.deps.named_route = ", ".join(graph.names)
+                    if wish is None:  # sonst suggested_stops: 29 Marken verleiteten zu 26 Suchen (Abenteuer 292)
+                        named_route["checkpoints"] = checkpoints(route.geometry, transport)
+    if not route_name and ctx.deps.named_route and len(waypoints) > 2 and user_named_route(ctx):
+        # Abenteuer 282: nach der passenden Route (357 km) eine zweite mit Etappenorten ohne route_name (295 km)
+        notes.append(
+            f"Ohne route_name gerechnet: Diese Route folgt „{ctx.deps.named_route}“ nicht, den der Nutzer wünscht. "
+            f'Rufe `plan_route` mit denselben Wegpunkten und route_name "{ctx.deps.named_route}" erneut auf.'
+        )
     if route is None and direct is not None and direct[0] is not None:
         route, label = direct[0], direct[1]
     if route is None:
@@ -944,6 +1024,20 @@ async def plan_route(
                 segment["lowest_m"] = round(lowest)
     if named_route:
         result["named_route"] = named_route
+    if (
+        wish
+        and not ctx.deps.stops_suggested  # sonst käme nach einem Abstecher zur Unterkunft eine andere Aufteilung
+        and any(segment["distance_km"] > wish.longest for segment in result["segments"])
+        and (stops_per_day := suggested_stops(route.geometry, wish, fixed_days(ctx.messages)))
+    ):
+        ctx.deps.stops_suggested = True
+        result["suggested_stops"] = stops_per_day
+        notes.append(
+            f"suggested_stops: Etappenenden für {wish} pro Tag. Suche Unterkünfte nur an diesen "
+            f"{len(stops_per_day)} Punkten (alle `find_accommodation` im selben Schritt; nur ohne Treffer bei "
+            "earlier bzw. later), wähle je Punkt genau eine und rufe `plan_route` dann mit Start, diesen "
+            "Unterkünften und Ziel auf."
+        )
     if main_roads:
         result["main_roads"] = main_roads
     track = ctx.deps.routes[route_id]

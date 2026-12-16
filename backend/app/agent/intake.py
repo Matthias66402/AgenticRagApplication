@@ -43,6 +43,8 @@ Liste führt den Planer in die Irre; lieber gar keine Orte als nur einen Teil.
 Schreibe Ortsnamen so, wie man sie in einer Karte sucht ("Garmisch-Partenkirchen", "Zwischenahner Meer"), ohne
 Zusätze wie "Bahnhof von". Setze `country_codes`, wenn das Land eindeutig ist (z. B. "de", "dk").
 
+Sind Start oder Ziel nur als Quelle, Mündung, Anfang oder Ende eines Flusses bzw. Fernwegs beschrieben ("von der
+Quelle bis zur Mündung"), gib dafür keine Orte aus und erfinde keine: Der Planer kennt die Endpunkte.
 Gib eine leere Liste aus, wenn die Nachricht keinen Ort nennt oder offen lässt, welcher gemeint ist, und bei
 Folgenachrichten, die nur einen bestehenden Plan ändern, ohne neue Orte zu nennen (z. B. "Tag 2 kürzer").
 Orte, die laut Kontext schon nachgeschlagen wurden, nicht noch einmal ausgeben.

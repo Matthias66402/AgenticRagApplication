@@ -31,6 +31,14 @@
       "named_route": true
     },
     {
+      "id": "rad-neckar-quelle-muendung",
+      "message": "Ich will eine Neckar-Radtour auf dem Neckarradweg von der Quelle bis zur Mündung flussabwärts mit dem Fahrrad fahren. Starten möchte ich am 15.07.2027. Täglich 65 - 75km. Übernachten möchte ich auf Campingplätzen, als Fallback in Hostels oder günstigen Hotels.",
+      "expected_output": "final_plan",
+      "transport": "cycling",
+      "distance_km": [340, 390],
+      "named_route": true
+    },
+    {
       "id": "rad-ostsee-polen-richtung",
       "message": "Ich möchte ab dem 15.07.2027 einen Fahrradurlaub auf dem Ostseeradweg unternehmen. Ich möchte in Swinemünde starten und eine 10-Tägige Tour richtung Osten unternehmen und täglich zwischen 50 und 75km fahren, in Ausnahmen auch bis zu 85km. Übernachten möchte ich primär auf Campingplätzen, ggf. auch in Hostels",
       "expected_output": "final_plan",

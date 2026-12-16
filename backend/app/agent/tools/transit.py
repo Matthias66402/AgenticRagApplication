@@ -1,20 +1,24 @@
 import datetime as dt
 import json
 import re
+from collections.abc import Sequence
 from typing import Any
 from urllib.parse import quote, urlencode
 from zoneinfo import ZoneInfo
 
 import httpx
-from pydantic_ai import RunContext
+from pydantic_ai import ModelMessage, RunContext
 
 from app.agent.deps import AgentDeps
 from app.agent.tools.common import http_error_message, response_json, tool_error
+from app.agent.tools.stages import user_texts
 
 MAX_WALK_SECONDS = 30 * 60  # Fußweg zur ersten bzw. von der letzten Haltestelle
 MIN_WALK_MINUTES = 3  # kürzere Fußwege innerhalb einer Station (Bahnsteigwechsel) nicht ausgeben
 # Bahn und Nahverkehr für die letzte Meile; ohne Fernbusse (COACH) und Flüge
 TRANSIT_MODES = "RAIL,SUBURBAN,METRO,SUBWAY,TRAM,BUS,FERRY,FUNICULAR,AERIAL_LIFT,CABLE_CAR"
+# Nur Bahn: RAIL umfasst Fern- und Regionalzüge; Regio-S-Bahnen wie die RS30 laufen in Transitous als METRO
+RAIL_MODES = "RAIL,SUBURBAN,METRO"
 MAX_CONNECTIONS = 3
 # Bus, Tram usw. nur für den Weg zum bzw. vom Bahnhof: Varianten mit denselben Zügen gelten als eine Verbindung
 LOCAL_MODES = {"WALK", "BUS", "TRAM", "SUBWAY", "FERRY", "FUNICULAR", "AERIAL_LIFT", "AREAL_LIFT", "CABLE_CAR"}
@@ -28,6 +32,28 @@ MODE_LABELS = {
     "BUS": "Bus", "TRAM": "Tram", "SUBWAY": "U-Bahn", "FERRY": "Fähre", "FUNICULAR": "Standseilbahn",
     "AERIAL_LIFT": "Seilbahn", "AREAL_LIFT": "Seilbahn", "CABLE_CAR": "Seilbahn",
 }  # fmt: skip
+
+# "ohne Busverbindung", "keine Busse", "nur mit der Bahn", "nur Bahnverbindungen"
+RAIL_ONLY = re.compile(
+    r"\b(ohne|kein\w*)\s+(\w+\s+)?bus(se|sen|verbindung\w*|fahrt\w*)?\b"
+    r"|\b(nur|ausschließlich)\s+(mit\s+)?((der|dem|per)\s+)?(bahn|zug|züge)(verbindung\w*|fahrt\w*)?\b",
+    re.IGNORECASE,
+)
+BY_BIKE = re.compile(
+    r"\b(fahrrad\w*|rad|räder\w*|e-?bike\w*|rad(tour|reise|urlaub|weg)\w*|\w+radwegs?|radeln)\b", re.IGNORECASE
+)
+BUS_WANTED = re.compile(r"\b(bus|busse|busverbindung\w*|öpnv|nahverkehr|öffis?|\w*verkehrsmitteln?)\b", re.IGNORECASE)
+
+
+def wants_rail_only(messages: Sequence[ModelMessage] | None) -> bool:
+    """Nur Züge, keine Busse? Ausdrücklich gewünscht oder bei Radtouren, sofern der Nutzer Bus bzw. ÖPNV nicht nennt.
+
+    Abenteuer 286-291: Zur Radtour mit Rückfahrt "mit der Bahn" kam jedes Mal der Bus 440; er nimmt kein Rad mit.
+    """
+    texts = user_texts(messages)
+    if any(RAIL_ONLY.search(text) for text in texts):
+        return True
+    return any(BY_BIKE.search(text) for text in texts) and not any(BUS_WANTED.search(text) for text in texts)
 
 
 def timetable_change(year: int) -> dt.date:
@@ -170,7 +196,8 @@ async def find_train_connections(
     Für die Anreise vom Wohnort zum Tourstart `arrive_by=True` mit der gewünschten Ankunftszeit nutzen,
     für die Rückreise vom Tourziel die früheste Abfahrtszeit nach Etappenende. Koordinaten per `geocode`;
     liegt der Ort weit ab von Haltestellen, den nächsten Talort oder Bahnhof verwenden.
-    Liefert keine Preise und keine verlässliche Angabe zur Fahrradmitnahme.
+    Möchte der Nutzer nur Züge oder ist es eine Radtour, sucht das Tool automatisch ohne Busse; dann die
+    Koordinaten der Bahnhöfe übergeben. Liefert keine Preise und keine verlässliche Angabe zur Fahrradmitnahme.
 
     Args:
         from_name: Kurzer Name des Abfahrtsorts, z. B. "Berlin".
@@ -189,7 +216,8 @@ async def find_train_connections(
         (Linie, Richtung, Gleis).
     """
     settings = ctx.deps.settings
-    key = (round(from_lat, 4), round(from_lon, 4), round(to_lat, 4), round(to_lon, 4), date, time, arrive_by)
+    rail_only = wants_rail_only(getattr(ctx, "messages", None))
+    key = (round(from_lat, 4), round(from_lon, 4), round(to_lat, 4), round(to_lon, 4), date, time, arrive_by, rail_only)
     if key in ctx.deps.train_queries:
         # Wiederholte identische Abfragen kosten nur LLM-Anfragen; das Modell soll mit dem Ergebnis weiterarbeiten
         return ctx.deps.train_queries[key]["result"] | {
@@ -210,7 +238,7 @@ async def find_train_connections(
         "toPlace": f"{to_lat},{to_lon}",
         "time": moment.isoformat(),
         "arriveBy": str(arrive_by).lower(),
-        "transitModes": TRANSIT_MODES,
+        "transitModes": RAIL_MODES if rail_only else TRANSIT_MODES,
         "numItineraries": 2 * MAX_CONNECTIONS,  # Spielraum für das Zusammenfassen gleicher Zugfolgen
         "maxPreTransitTime": MAX_WALK_SECONDS,
         "maxPostTransitTime": MAX_WALK_SECONDS,
@@ -225,6 +253,12 @@ async def find_train_connections(
     except httpx.HTTPError as exc:
         return tool_error(http_error_message("Transitous", exc))
 
+    if rail_only:  # Schienenersatzverkehr läuft als Bus unter einer Zuglinie
+        itineraries = [
+            it
+            for it in itineraries
+            if all(leg["mode"] == "WALK" or leg["mode"] not in LOCAL_MODES for leg in it["legs"])
+        ]
     connections = [_connection(it, from_name, to_name) for it in _distinct(itineraries, arrive_by)]
     connections.sort(key=lambda c: c["departure"])
     bahn_url = bahn_search_url(from_name, from_lat, from_lon, to_name, to_lat, to_lon, moment, arrive_by)
@@ -242,7 +276,9 @@ async def find_train_connections(
         }
     elif not connections:
         return tool_error(
-            f"Keine Verbindung {from_name} → {to_name} gefunden. Nächstgelegenen Bahnhof oder andere Uhrzeit "
+            f"Keine Verbindung {from_name} → {to_name} gefunden"
+            + (" (nur Züge, ohne Bus, höchstens 30 min Fußweg zum Bahnhof)" if rail_only else "")
+            + ". Nächstgelegenen Bahnhof oder andere Uhrzeit "
             f"versuchen oder auf die Verbindungssuche bei bahn.de verweisen: {bahn_url}"
         )
     else:

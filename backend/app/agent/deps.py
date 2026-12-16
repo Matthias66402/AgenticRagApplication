@@ -26,6 +26,17 @@ class AgentDeps:
     routes: dict[str, list[list[float]]] = field(default_factory=dict)
     # Fahrplanabfragen dieses Laufs: Schlüssel aus den Suchparametern -> Abfrage samt Verbindungen
     train_queries: dict[tuple[Any, ...], dict[str, Any]] = field(default_factory=dict)
+    # Unterkunftssuchen dieses Laufs: (Suchparameter ohne Ort, lat, lon, Ergebnis); find_accommodation beantwortet
+    # Wiederholungen daraus
+    accommodation_searches: list[tuple[tuple[Any, ...], float, float, dict[str, Any]]] = field(default_factory=list)
+    # `plan_route`-Aufrufe dieses Laufs (Obergrenze: routing.MAX_ROUTE_CALLS)
+    route_calls: int = 0
+    # Name des Fernwegs, dem eine Route dieses Laufs überwiegend folgt
+    named_route: str | None = None
+    # Hinweis auf die Endpunkte des Fernwegs ("von der Quelle bis zur Mündung") schon gegeben; kommt einmal je Lauf
+    route_ends_hinted: bool = False
+    # Etappenenden für die Tagesdistanz (plan_route: suggested_stops) schon vorgeschlagen; kommt einmal je Lauf
+    stops_suggested: bool = False
     # Hinweis aus dem Intake für die Anweisungen des Planers in diesem Lauf (z. B. aufgelöstes Startdatum); nicht in
     # der Nutzernachricht, weil er nur für die aktuelle Nachricht gilt und spätere Läufe ihn sonst als Nutzertext läsen
     intake_note: str | None = None

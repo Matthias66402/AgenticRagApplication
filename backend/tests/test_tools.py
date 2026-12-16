@@ -816,6 +816,92 @@ def test_gap_in_named_route_is_bridged() -> None:
     assert named_route.guide(graph, [west[0], far_east[-1]]).off_route_legs == [1]
 
 
+def test_route_ends_are_ordered_and_plausible() -> None:
+    """Endpunkte aus der Katalogdatei: Quelle vor Mündung, nur wo der Katalog den ganzen Verlauf enthält."""
+    ends = named_route.route_ends("Neckartal-Radweg")
+    assert ends and "Neckarquelle" in ends[0].name and ends[0].lat < ends[1].lat
+    assert named_route.route_ends("Elberadweg") is None  # Quelle in Tschechien fehlt im Katalog
+    assert named_route.route_ends("Testweg") is None
+
+
+@pytest.fixture
+def testweg_ends(monkeypatch) -> None:
+    ends = (named_route.RouteEnd("Testquelle", 53.10, 8.20), named_route.RouteEnd("Testmündung", 52.90, 8.20))
+    for module in (named_route, routing):
+        monkeypatch.setattr(module, "route_ends", lambda name: ends if name == "Testweg" else None)
+
+
+@respx.mock
+async def test_waypoints_off_the_named_route_are_rejected_with_its_ends(ctx, testweg_ends) -> None:
+    """Abenteuer 284: geratener Start weitab vom Neckar → Fehler mit den Endpunkten statt einer Route abseits."""
+    await add_test_route()
+    brouter = respx.get(BROUTER_URL).mock(side_effect=brouter_echo)
+    guessed = Coordinate(lat=53.10, lon=9.20)  # ~65 km östlich
+    result = await plan_route(ctx, [guessed, END], TransportMode.cycling, "Testweg")
+    assert "route_id" not in result and ctx.deps.routes == {} and brouter.call_count == 0
+    assert "Wegpunkt 1 liegt 64 km entfernt" in result["error"]
+    assert "Testquelle (lat 53.1, lon 8.2) bis Testmündung (lat 52.9, lon 8.2)" in result["error"]
+
+
+@respx.mock
+async def test_whole_route_starts_and_ends_at_its_ends(ctx, testweg_ends) -> None:
+    await add_test_route()
+    respx.get(BROUTER_URL).mock(side_effect=brouter_echo)
+    ctx.messages = [ModelRequest(parts=[UserPromptPart(content="Testweg von der Quelle bis zur Mündung")])]
+    middle = Coordinate(lat=52.94, lon=8.22)
+    result = await plan_route(ctx, [middle, END], TransportMode.cycling, "Testweg")
+    assert "ganzen Fernweg" in result["error"] and "Testquelle" in result["error"]
+    # Der Hinweis kommt nur einmal; mit den Endpunkten (auch in Gegenrichtung) gäbe es ihn nicht
+    assert "route_id" in await plan_route(ctx, [middle, END], TransportMode.cycling, "Testweg")
+    ctx.deps.route_ends_hinted, ctx.deps.named_route = False, None
+    assert "route_id" in await plan_route(ctx, [END, START], TransportMode.cycling, "Testweg")
+
+
+@pytest.mark.parametrize(
+    ("message", "whole"),
+    [
+        ("Neckarradweg von der Quelle bis zur Mündung", True),
+        ("von der Neckarquelle zur Neckarmündung radeln", True),
+        ("den gesamten Weser-Radweg fahren", True),
+        ("Auf dem Weser-Radweg von Hameln nach Bremen", False),
+        ("Berechne die ganze Route neu", False),
+    ],
+)
+def test_wants_whole_route(message: str, whole: bool) -> None:
+    ctx = SimpleNamespace(messages=[ModelRequest(parts=[UserPromptPart(content=message)])])
+    assert routing.wants_whole_route(ctx) is whole
+
+
+@respx.mock
+async def test_route_without_name_after_named_route_gets_hint(ctx) -> None:
+    await add_test_route()
+    respx.get(BROUTER_URL).mock(side_effect=brouter_echo)
+    respx.post(url__startswith="https://api.heigit.org/openrouteservice/").respond(status_code=503)
+    ctx.messages = [ModelRequest(parts=[UserPromptPart(content="Auf dem Testradweg")])]
+    await plan_route(ctx, [START, END], TransportMode.cycling, "Testweg")
+    stage = Coordinate(lat=53.0, lon=8.2)
+    result = await plan_route(ctx, [START, stage, END], TransportMode.cycling)
+    assert 'route_name "Testweg" erneut' in result["note"]
+
+
+async def test_route_calls_are_limited(ctx) -> None:
+    ctx.deps.route_calls = routing.MAX_ROUTE_CALLS
+    result = await plan_route(ctx, [START, END], TransportMode.cycling)
+    assert "keine weitere berechnet" in result["error"]
+
+
+@respx.mock
+async def test_repeated_accommodation_search_is_answered_from_the_run(ctx) -> None:
+    geocode_module._cache.clear()
+    search = respx.get(geocode_module.NOMINATIM_URL).respond(json=[])
+    first = await find_accommodation(ctx, 49.668, 9.16, AccommodationType.camping)
+    again = await find_accommodation(ctx, 49.66803, 9.15965, AccommodationType.camping)  # gerundete Koordinaten
+    assert search.call_count == 1 and again["results"] == first["results"]
+    assert "schon gesucht" in again["hint"] and "hint" not in first
+    await find_accommodation(ctx, 49.7, 9.16, AccommodationType.camping)  # 3,5 km weiter
+    assert search.call_count == 2
+
+
 @respx.mock
 async def test_unroutable_section_of_named_route_is_routed_freely(ctx) -> None:
     """Erreicht kein Router einen Stützpunkt (Radweg über den Abschlussdeich), wird nur dieser Abschnitt zwischen
@@ -1314,6 +1400,34 @@ async def test_train_connections(ctx) -> None:
     assert [leg["line"] for leg in late["legs"]] == ["Fußweg (8 min)", "RB6"]
     assert late["legs"][0]["from_stop"] == "München"
     assert late["legs"][1]["direction"] == "Mittenwald"
+
+
+@respx.mock
+async def test_train_connections_without_bus(ctx) -> None:
+    """Abenteuer 286-291: Rückfahrt einer Radtour mit dem Bus 440."""
+    with_bus = dict(TRANSIT_OK["itineraries"][1])
+    bus = transit_leg("BUS", transit_place("Stachus"), transit_place("München Hbf"),
+                      "2026-10-24T05:00:00Z", "2026-10-24T05:08:00Z", displayName="440")  # fmt: skip
+    with_bus |= {"legs": [bus, *with_bus["legs"]]}
+    route = respx.get(get_settings().transit_api_url).respond(json={"itineraries": [with_bus]})
+    ctx.messages = [ModelRequest(parts=[UserPromptPart(content="Radtour, mit der Bahn zurück")])]
+    result = await find_train_connections(ctx, **TRANSIT_ARGS)
+    assert "BUS" not in route.calls.last.request.url.params["transitModes"]
+    assert "nur Züge, ohne Bus" in result["error"]
+    ctx.messages = [ModelRequest(parts=[UserPromptPart(content="Wanderung, mit der Bahn zurück")])]
+    assert (await find_train_connections(ctx, **TRANSIT_ARGS))["connections"]
+
+
+@respx.mock
+async def test_route_suggests_stops_for_daily_distance(ctx) -> None:
+    await add_test_route()
+    respx.get(BROUTER_URL).mock(side_effect=brouter_echo)
+    ctx.messages = [ModelRequest(parts=[UserPromptPart(content="Testradweg, täglich nicht mehr als 15 km")])]
+    result = await plan_route(ctx, [START, END], TransportMode.cycling, "Testweg")
+    assert "checkpoints" not in result["named_route"]
+    assert len(result["suggested_stops"]) == 1 and "nur an diesen 1 Punkten" in result["note"]
+    again = await plan_route(ctx, [START, END], TransportMode.cycling, "Testweg")
+    assert "suggested_stops" not in again  # einmal je Lauf
 
 
 @respx.mock
