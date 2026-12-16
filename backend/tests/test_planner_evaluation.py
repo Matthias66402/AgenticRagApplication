@@ -63,6 +63,22 @@ def test_plan_checks() -> None:
     assert check_output(case, plan, [found, single], deps({"r-1": []}))["knowledge_searches"] is False
 
 
+def test_doubled_share() -> None:
+    case = {"expected_output": "final_plan", "max_doubled_share": 0.2}
+    square = [[53.0, 8.0], [53.0, 8.1], [53.1, 8.1], [53.1, 8.0], [53.0, 8.0]]
+    routes = {"loop": square, "back": [*square[:3], *square[1::-1]], "one-way": square[:3], "home": square[2:]}
+
+    def check(*route_ids: str) -> bool:
+        plan = AdventurePlan.model_validate(make_plan() | {"route_ids": list(route_ids)})
+        return check_output(case, plan, [], deps(routes))["doubled_share"]
+
+    assert check("loop")
+    assert check("one-way", "home")  # Hin- und Rückweg als zwei Routen
+    assert not check("back")  # derselbe Weg zurück
+    assert not check("one-way")  # keine Rundtour
+    assert not check()
+
+
 def test_other_outputs() -> None:
     assert check_output({"expected_output": "ask_user"}, ClarificationQuestion(question="Wohin?"), [], deps()) == {
         "output_type": True

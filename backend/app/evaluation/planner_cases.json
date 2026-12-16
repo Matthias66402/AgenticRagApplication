@@ -54,6 +54,30 @@
       "journeys": true
     },
     {
+      "id": "rad-rundtour-anderer-rueckweg",
+      "message": "Ich möchte kommenden Samstag ab 10:00 Uhr mit dem Rad eine Rundtour ab Oldenburg unternehmen. Sie soll über Bad Zwischenahn gehen, einen anderen Rückweg nehmen und ca. 60 km betragen. Ich möchte Hauptstraßen weitgehend meiden.",
+      "expected_output": "final_plan",
+      "transport": "cycling",
+      "duration_days": 1,
+      "max_doubled_share": 0.2
+    },
+    {
+      "id": "wandern-umrundung-tegernsee",
+      "message": "Tages-Wanderung kommenden Samstag ab 9:00 rund um den Tegernsee, Start und Ende ist Tegernsee (Ort)",
+      "expected_output": "final_plan",
+      "transport": "hiking",
+      "duration_days": 1,
+      "max_doubled_share": 0.2
+    },
+    {
+      "id": "wandern-mit-oepnv",
+      "message": "Ich möchte kommenden Samstag eine Tageswanderung rund um den Dümmer machen, Start und Ende in Lembruch. Von Oldenburg möchte ich mit öffentlichen Verkehrsmitteln nach Lembruch anreisen und abends wieder zurück.",
+      "expected_output": "final_plan",
+      "transport": "hiking",
+      "duration_days": 1,
+      "journeys": true
+    },
+    {
       "id": "bahnauskunft",
       "message": "Welche Zugverbindungen gibt es morgen gegen 9 Uhr von Oldenburg nach Hannover?",
       "expected_output": "answer_user",

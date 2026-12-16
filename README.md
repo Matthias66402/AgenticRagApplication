@@ -167,7 +167,7 @@ Die Testfragen wurden mit Kenntnis der Dokumente geschrieben und die Wissensbasi
 
 ## Planer messen
 
-`backend/app/evaluation/planner_cases.json` enthält feste Anfragen an den Planungs-Agenten (Rad-Tagestour, mehrtägige Hüttenwanderung, Radtour mit Zug-Anreise, Bahnauskunft, mit dem Rad zum Bahnhof, unvollständige Anfrage). Die Auswertung schickt jede Anfrage wie im Chat durch den LangGraph-Graphen (Intake, Vorab-Phase, Planer), mit echten Modellen und echten Tools:
+`backend/app/evaluation/planner_cases.json` enthält feste Anfragen an den Planungs-Agenten (Rad-Tagestour, mehrtägige Hüttenwanderung, Radtour mit Zug-Anreise, Rundtour mit anderem Rückweg, Umrundung eines Sees, Wanderung mit ÖPNV-Anreise, Bahnauskunft, mit dem Rad zum Bahnhof, unvollständige Anfrage). Die Auswertung schickt jede Anfrage wie im Chat durch den LangGraph-Graphen (Intake, Vorab-Phase, Planer), mit echten Modellen und echten Tools:
 
 ```bash
 docker compose exec backend python -m app.evaluation.planner                                   # alle Fälle, je 2 Läufe
@@ -177,7 +177,7 @@ docker compose exec -e LLM_REASONING_EFFORT=low backend python -m app.evaluation
 
 Der Bericht nennt Git-Commit und Hash je Prompt (`config.git_commit`, `config.prompt_hashes`), damit klar ist, welche Fassung gemessen wurde. Prompt-Änderungen am besten einzeln committen und davor und danach messen.
 
-Gemessen werden Laufzeit (davon Wartezeit auf Tools), die Phasen des Graphen (Intake, Vorab-Phase, Planer), Dauer je Tool, Modellaufrufe (auch je Modell), Eingabe-, Cache-, Ausgabe- und Reasoning-Tokens, Kosten und Wiederholungen durch die Selbstprüfung. Die Qualitätsprüfungen je Fall: erwarteter Ausgabetyp, beide Pflichtsuchen des Recherche-Agenten in der Wissensbasis, Packliste und Sicherheitshinweise, Quellen, Routen-IDs aus `plan_route`, Unterkünfte nur aus `find_accommodation` bzw. `plan_hut_tour`, An- und Rückreise bzw. Weg zum Bahnhof, wo verlangt, und bei Fernweg-Touren eine Route ohne Teilstücke abseits des Fernwegs. Ein Durchlauf (alle Fälle, je 2 Läufe) kostet etwa 0,17-0,21 $ und dauert rund 20-30 Minuten. Er belegt dasselbe Ratenlimit wie die App; währenddessen die App nicht nutzen, sonst scheitern Anfragen mit „Anfragelimit erreicht“.
+Gemessen werden Laufzeit (davon Wartezeit auf Tools), die Phasen des Graphen (Intake, Vorab-Phase, Planer), Dauer je Tool, Modellaufrufe (auch je Modell), Eingabe-, Cache-, Ausgabe- und Reasoning-Tokens, Kosten und Wiederholungen durch die Selbstprüfung. Die Qualitätsprüfungen je Fall: erwarteter Ausgabetyp, beide Pflichtsuchen des Recherche-Agenten in der Wissensbasis, Packliste und Sicherheitshinweise, Quellen, Routen-IDs aus `plan_route`, Unterkünfte nur aus `find_accommodation` bzw. `plan_hut_tour`, An- und Rückreise bzw. Weg zum Bahnhof, wo verlangt, bei Fernweg-Touren eine Route ohne Teilstücke abseits des Fernwegs und bei Rundtouren mit `max_doubled_share` höchstens dieser Anteil doppelt gefahrener Strecke. Ein Durchlauf (alle Fälle, je 2 Läufe) kostet etwa 0,17-0,21 $ und dauert rund 20-30 Minuten. Er belegt dasselbe Ratenlimit wie die App; währenddessen die App nicht nutzen, sonst scheitern Anfragen mit „Anfragelimit erreicht“.
 
 Stand 02.11.2026 (gpt-5-mini als Planer, Standard-Reasoning; 9 Fälle mit je 2 Läufen, Mittel je Anfrage). Vorher: Planer als einzelner PydanticAI-Agent. Nachher: LangGraph mit Intake (gpt-4o-mini), Geocoding und Recherche als parallele Vorab-Knoten und gebündelter Relevanzprüfung.
 

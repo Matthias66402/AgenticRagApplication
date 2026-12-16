@@ -50,6 +50,7 @@ from app.agent.intake import intake_agent
 from app.agent.plan_schema import AdventurePlan, ClarificationQuestion, TextAnswer, TrainTripPlan
 from app.agent.planner import planner_agent
 from app.agent.research import research_agent
+from app.agent.tools.routing import doubled_km, is_loop
 from app.config import get_settings
 from app.db import SessionLocal, engine
 from app.rag.relevance import get_relevance_agent
@@ -129,6 +130,18 @@ def tool_returns(messages: list[ModelMessage], tool_name: str) -> list[Any]:
     ]
 
 
+def loop_within(route_ids: list[str], deps: AgentDeps, max_doubled_share: float) -> bool:
+    """Rundtour, die höchstens diesen Anteil ihrer Strecke doppelt befährt (Abenteuer 210 und 237).
+
+    Gemessen an der Geometrie wie `check_round_trip`. Die Prüfung im Planer hakt nur einmal je Lauf nach und lässt den
+    nächsten Plan durch; hier fällt auf, wenn das nicht geholfen hat."""
+    track = [point for rid in dict.fromkeys(route_ids) for point in deps.routes.get(rid, [])]
+    if not is_loop(track):
+        return False
+    doubled, total = doubled_km(track)
+    return total > 0 and doubled / total < max_doubled_share
+
+
 def check_output(case: dict[str, Any], output: Any, messages: list[ModelMessage], deps: AgentDeps) -> dict[str, bool]:
     """Fallabhängige Qualitätsprüfungen; der Ausgabetyp wird immer geprüft."""
     checks = {"output_type": OUTPUT_NAMES.get(type(output)) == case["expected_output"]}
@@ -165,6 +178,8 @@ def check_output(case: dict[str, Any], output: Any, messages: list[ModelMessage]
                 if isinstance(result, dict) and result.get("named_route", {}).get("off_route_legs") == []
             }
             checks["named_route"] = any(route_id in along for route_id in output.route_ids)
+        if (max_share := case.get("max_doubled_share")) is not None:
+            checks["doubled_share"] = loop_within(output.route_ids, deps, max_share)
         if case.get("journeys"):
             checks["journeys"] = output.outbound_journey is not None and output.return_journey is not None
     if isinstance(output, TrainTripPlan) and case.get("access"):
