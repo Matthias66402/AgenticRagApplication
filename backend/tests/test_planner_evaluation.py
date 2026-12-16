@@ -79,6 +79,22 @@ def test_doubled_share() -> None:
     assert not check()
 
 
+def test_route_length() -> None:
+    """Gemessen an der Route, nicht an den Etappenwerten des Modells: 0,1° Breite sind rund 11,1 km."""
+    routes = {"out": [[53.0, 8.0], [53.1, 8.0]], "back": [[53.1, 8.0], [53.0, 8.0]], "far": [[50.0, 8.0], [50.1, 8.0]]}
+
+    def check(limits: list[float], *route_ids: str) -> bool:
+        plan = AdventurePlan.model_validate(make_plan() | {"route_ids": list(route_ids)})
+        case = {"expected_output": "final_plan", "distance_km": limits}
+        return check_output(case, plan, [], deps(routes))["distance_km"]
+
+    assert check([20, 25], "out", "back")
+    assert check([10, 12], "out", "out")  # doppelt genannt zählt einmal
+    assert check([20, 25], "out", "far")  # Lücke zwischen den Routen zählt nicht
+    assert not check([50, 70], "out", "back")
+    assert not check([1, 70])
+
+
 def test_other_outputs() -> None:
     assert check_output({"expected_output": "ask_user"}, ClarificationQuestion(question="Wohin?"), [], deps()) == {
         "output_type": True

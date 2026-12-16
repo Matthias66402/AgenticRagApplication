@@ -16,6 +16,7 @@ einer Änderung laufen lässt, z. B. ``LLM_REASONING_EFFORT=low python -m app.ev
 import argparse
 import asyncio
 import datetime as dt
+import itertools
 import json
 import statistics
 import sys
@@ -50,6 +51,7 @@ from app.agent.intake import intake_agent
 from app.agent.plan_schema import AdventurePlan, ClarificationQuestion, TextAnswer, TrainTripPlan
 from app.agent.planner import planner_agent
 from app.agent.research import research_agent
+from app.agent.tools.common import haversine_km
 from app.agent.tools.routing import doubled_km, is_loop
 from app.config import get_settings
 from app.db import SessionLocal, engine
@@ -130,12 +132,26 @@ def tool_returns(messages: list[ModelMessage], tool_name: str) -> list[Any]:
     ]
 
 
+def route_track(route_ids: list[str], deps: AgentDeps) -> list[list[float]]:
+    """Geometrie der Routen des Plans hintereinander, doppelt genannte nur einmal."""
+    return [point for rid in dict.fromkeys(route_ids) for point in deps.routes.get(rid, [])]
+
+
+def route_km(route_ids: list[str], deps: AgentDeps) -> float:
+    """Länge aus den Geometrien statt aus den Angaben des Modells; Lücken zwischen zwei Routen zählen nicht."""
+    return sum(
+        haversine_km(*a[:2], *b[:2])
+        for rid in dict.fromkeys(route_ids)
+        for a, b in itertools.pairwise(deps.routes.get(rid, []))
+    )
+
+
 def loop_within(route_ids: list[str], deps: AgentDeps, max_doubled_share: float) -> bool:
     """Rundtour, die höchstens diesen Anteil ihrer Strecke doppelt befährt (Abenteuer 210 und 237).
 
     Gemessen an der Geometrie wie `check_round_trip`. Die Prüfung im Planer hakt nur einmal je Lauf nach und lässt den
     nächsten Plan durch; hier fällt auf, wenn das nicht geholfen hat."""
-    track = [point for rid in dict.fromkeys(route_ids) for point in deps.routes.get(rid, [])]
+    track = route_track(route_ids, deps)
     if not is_loop(track):
         return False
     doubled, total = doubled_km(track)
@@ -178,6 +194,8 @@ def check_output(case: dict[str, Any], output: Any, messages: list[ModelMessage]
                 if isinstance(result, dict) and result.get("named_route", {}).get("off_route_legs") == []
             }
             checks["named_route"] = any(route_id in along for route_id in output.route_ids)
+        if limits := case.get("distance_km"):  # [min, max] der berechneten Route
+            checks["distance_km"] = limits[0] <= route_km(output.route_ids, deps) <= limits[1]
         if (max_share := case.get("max_doubled_share")) is not None:
             checks["doubled_share"] = loop_within(output.route_ids, deps, max_share)
         if case.get("journeys"):

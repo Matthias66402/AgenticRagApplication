@@ -59,6 +59,7 @@
       "expected_output": "final_plan",
       "transport": "cycling",
       "duration_days": 1,
+      "distance_km": [50, 70],
       "max_doubled_share": 0.2
     },
     {
