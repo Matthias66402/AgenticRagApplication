@@ -34,7 +34,7 @@ from app.agent.tools.named_route import (
     route_ends,
     split_route_names,
 )
-from app.agent.tools.stages import daily_distance, fixed_days, suggested_stops, user_texts
+from app.agent.tools.stages import daily_distance, fixed_days, long_climbs, shorter_climbs, suggested_stops, user_texts
 
 ORS_URL = "https://api.heigit.org/openrouteservice/v2/directions/{profile}/geojson"
 BROUTER_URL = "https://brouter.de/brouter"
@@ -1130,11 +1130,18 @@ async def plan_route(
                 segment["lowest_m"] = round(lowest)
     if named_route:
         result["named_route"] = named_route
+    climbs = shorter_climbs(getattr(ctx, "messages", None))
+    if climbs and len(result["segments"]) == len(stops) - 1:
+        # Für check_daily_distance und zur Erklärung der kürzeren Etappen
+        gained = long_climbs(route.geometry)
+        cuts = [*cut_indices(route.geometry, stops), len(gained) - 1][: len(stops)]
+        for segment, (a, b) in zip(result["segments"], itertools.pairwise(cuts), strict=True):
+            segment["long_climbs_m"] = round(gained[b] - gained[a])
     if (
         wish
         and not ctx.deps.stops_suggested  # sonst käme nach einem Abstecher zur Unterkunft eine andere Aufteilung
         and any(segment["distance_km"] > wish.longest for segment in result["segments"])
-        and (stops_per_day := suggested_stops(route.geometry, wish, fixed_days(ctx.messages)))
+        and (stops_per_day := suggested_stops(route.geometry, wish, fixed_days(ctx.messages), climbs))
     ):
         ctx.deps.stops_suggested = True
         result["suggested_stops"] = stops_per_day
@@ -1143,7 +1150,12 @@ async def plan_route(
             f"{len(stops_per_day)} Punkten (alle `find_accommodation` im selben Schritt; nur ohne Treffer bei "
             "earlier bzw. later), wähle je Punkt genau eine und rufe `plan_route` dann mit Start, diesen "
             "Unterkünften und Ziel auf."
-        )
+            + (
+                " Etappen mit viel Anstieg sind dabei schon kürzer, wie vom Nutzer gewünscht: Übernimm das so, gleiche "
+                "die Längen nicht an und such dort eher bei earlier als bei later."
+                if climbs else ""
+            )
+        )  # fmt: skip
     if main_roads:
         result["main_roads"] = main_roads
     track = ctx.deps.routes[route_id]

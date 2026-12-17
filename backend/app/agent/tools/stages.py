@@ -53,6 +53,18 @@ SINGLE_TOLERANCE = 0.15  # "70 km pro Tag" → 60-80 km
 SHORT_FACTOR = 0.75
 LONG_FACTOR = 1.25
 LIMIT_FACTOR = 1.05  # bei ausdrücklicher Obergrenze ("maximal 85 km")
+# "Auf langen steilen Abschnitten etwas weniger", "bei Strecken mit langen, steilen Anstiegen weniger"
+SHORTER_CLIMBS = re.compile(
+    r"(steil|steigung|anstieg|bergig|bergauf|höhenmeter|\bpässe|\bpass\b)[^.!?]*\b(weniger|kürzer\w*|reduzier\w*)\b"
+    r"|\b(kürzer\w*|weniger\s+(km|kilometer|strecke))\b[^.!?]*(steil|steigung|anstieg|bergig|bergauf|höhenmeter)",
+    re.IGNORECASE,
+)
+# So viele Höhenmeter bergauf zählen dann wie ein zusätzlicher km: 500 Hm kürzen eine Etappe um 20 km
+CLIMB_M_PER_KM = 25.0
+# Es zählen nur lange Anstiege ab dieser Höhe. Die Summe aller Höhenmeter taugt nicht: Auf der Via Claudia Augusta
+# ergeben ORS und BRouter 6950 bzw. 3250 Hm (Rauschen der Höhendaten), bei langen Anstiegen beide etwa 1950 Hm.
+LONG_CLIMB_M = 100.0
+STEEP_STAGE_M = 500.0  # ab so viel langem Anstieg soll eine Etappe nicht über der gewünschten Spanne liegen
 ALTERNATIVE_KM = 8.0  # Ausweichpunkte vor und nach jedem Etappenende
 
 
@@ -149,6 +161,61 @@ def tour_days(messages: Sequence[ModelMessage] | None) -> int | None:
     return None
 
 
+def shorter_climbs(messages: Sequence[ModelMessage] | None) -> bool:
+    """Wünscht der Nutzer an Tagen mit viel Anstieg kürzere Etappen?"""
+    return any(SHORTER_CLIMBS.search(text) for text in user_texts(messages))
+
+
+def effort(distance_km: float, climb_m: float) -> float:
+    """Strecke in km samt Zuschlag für lange Anstiege."""
+    return distance_km + climb_m / CLIMB_M_PER_KM
+
+
+def long_climbs(geometry: list[list[float]]) -> list[float]:
+    """Bis zu jedem Punkt in langen Anstiegen gewonnene Höhenmeter.
+
+    Ein Anstieg reicht vom tiefsten zum höchsten Punkt und endet erst, wenn es danach um LONG_CLIMB_M bergab geht.
+    """
+    heights = [point[2] if len(point) > 2 else None for point in geometry]
+    gained = [0.0] * len(geometry)
+    low: float | None = None  # tiefster Punkt vor einem möglichen Anstieg
+    low_at = 0
+    top = climbed = 0.0  # höchster Punkt des laufenden Anstiegs, bisher gezählte Höhenmeter
+    climbing = False
+    for i, height in enumerate(heights):
+        if height is not None:
+            if climbing:
+                if height > top:
+                    climbed += height - top
+                    top = height
+                elif top - height >= LONG_CLIMB_M:
+                    climbing, low, low_at = False, height, i
+            elif low is None or height <= low:
+                low, low_at = height, i
+            elif height - low >= LONG_CLIMB_M:
+                # Der Anstieg begann schon am tiefsten Punkt: Höhenmeter dort nachtragen
+                best = low
+                for j in range(low_at, i):
+                    if (earlier := heights[j]) is not None:
+                        best = max(best, earlier)
+                    gained[j] = climbed + best - low
+                climbed += height - low
+                top, climbing = height, True
+        gained[i] = climbed
+    return gained
+
+
+def effort_profile(geometry: list[list[float]], climbs: bool) -> list[tuple[float, float]]:
+    """Kilometerstand und bis dahin geleisteter Aufwand je Punkt; ohne `climbs` ist beides gleich."""
+    profile = [(0.0, 0.0)]
+    gained = long_climbs(geometry) if climbs else [0.0] * len(geometry)
+    km = 0.0
+    for (a, b), climb in zip(itertools.pairwise(geometry), gained[1:], strict=True):
+        km += haversine_km(a[0], a[1], b[0], b[1])
+        profile.append((km, effort(km, climb)))
+    return profile
+
+
 def points_at(geometry: list[list[float]], marks: list[float]) -> list[dict[str, float]]:
     """Punkte der Route bei den (aufsteigenden) Kilometerständen."""
     result = []
@@ -162,13 +229,17 @@ def points_at(geometry: list[list[float]], marks: list[float]) -> list[dict[str,
     return result
 
 
-def suggested_stops(geometry: list[list[float]], wish: DailyDistance, days: int | None) -> list[dict[str, Any]]:
+def suggested_stops(
+    geometry: list[list[float]], wish: DailyDistance, days: int | None, climbs: bool = False
+) -> list[dict[str, Any]]:
     """Gleichmäßige Etappenenden (ohne das Ziel) für die Tagesdistanz, je mit einem Punkt davor und danach.
 
     Reicht eine feste Dauer nicht für die ganze Route (Tour "Richtung Osten, 10 Tage"), liegt auch das Ende des
-    letzten Tages auf der Strecke.
+    letzten Tages auf der Strecke. Mit `climbs` sind Etappen mit viel Anstieg kürzer: Abenteuer 334 hatte auf der
+    Via Claudia Augusta gerade an den drei Tagen mit über 1000 Hm die längsten Etappen (78-83 km).
     """
-    total = sum(haversine_km(a[0], a[1], b[0], b[1]) for a, b in itertools.pairwise(geometry))
+    profile = effort_profile(geometry, climbs)
+    total_km, total = profile[-1]
     if days and total > days * wish.longest:
         step, count = ((wish.low or 0.8 * wish.high) + wish.high) / 2, days
     else:
@@ -179,8 +250,8 @@ def suggested_stops(geometry: list[list[float]], wish: DailyDistance, days: int 
         step, count = total / day_count, day_count - 1
     stops = []
     for day in range(1, count + 1):
-        mark = day * step
-        marks = [mark - ALTERNATIVE_KM, mark, min(mark + ALTERNATIVE_KM, total - 0.1)]
+        mark = next((km for km, done in profile if done >= day * step), total_km)
+        marks = [mark - ALTERNATIVE_KM, mark, min(mark + ALTERNATIVE_KM, total_km - 0.1)]
         points = points_at(geometry, marks)
         if len(points) == len(marks):
             stops.append({"day": day, **points[1], "earlier": points[0], "later": points[2]})

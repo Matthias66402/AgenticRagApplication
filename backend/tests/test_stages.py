@@ -1,6 +1,7 @@
 """Tagesdistanz und Dauer aus Nutzernachrichten, daraus berechnete Etappenenden und die Prüfungen des Plans dazu."""
 
 import datetime as dt
+import itertools
 from types import SimpleNamespace
 from typing import Any
 
@@ -26,10 +27,19 @@ from app.agent.planner import (
     check_stage_distances,
     check_tour_as_text,
     check_tour_complete,
+    offer_hiking_time,
     rest_on_return_day,
 )  # fmt: skip
 from app.agent.tools.named_route import missing_route_names, named_way, split_route_names
-from app.agent.tools.stages import DailyDistance, parse_daily_distance, parse_days, suggested_stops, tour_days
+from app.agent.tools.stages import (
+    DailyDistance,
+    long_climbs,
+    parse_daily_distance,
+    parse_days,
+    shorter_climbs,
+    suggested_stops,
+    tour_days,
+)
 from app.agent.tools.transit import find_train_connections, returns_on_first_day, wants_rail_only
 from app.config import get_settings
 from tests.test_agent import make_plan
@@ -90,6 +100,48 @@ def test_suggested_stops_split_evenly() -> None:
     assert suggested_stops(line[:60], DailyDistance(65, 75), None) == []  # ein Tag
 
 
+CLIMBS = "Täglich zwischen 60 und 75km fahren. Auf langen steilen Abschnitten etwas weniger."
+
+
+def test_stops_are_closer_on_climbs() -> None:
+    """Abenteuer 334: Die Etappen mit über 1000 Hm waren die längsten."""
+    # ~360 km, davon km 120-180 bergauf (2000 Hm)
+    line = [[48.0 + i * 0.01, 9.0, min(max(i - 108, 0), 54) * 37.0] for i in range(325)]
+    wish = DailyDistance(60, 75)
+    flat = [stop["km"] for stop in suggested_stops(line, wish, None)]
+    marks = [0, *(stop["km"] for stop in suggested_stops(line, wish, None, climbs=True)), 361]
+    stages = [b - a for a, b in itertools.pairwise(marks)]
+    assert flat == pytest.approx([72, 144, 216, 288], abs=1.5)
+    assert min(stages) < 50 and max(stages) <= 75  # bergauf deutlich kürzer, sonst im Wunschbereich
+    assert len(stages) in (5, 6)
+
+
+@pytest.mark.parametrize(
+    ("text", "wanted"),
+    [
+        (CLIMBS, True),
+        ("60 bis 75 km pro Tag, bei Strecken mit langen, steilen Anstiegen weniger.", True),
+        ("bei Tagesstrecken mit langer und starker Steigung weniger als den Schnitt", True),
+        ("Kürzere Etappen, wenn es steil wird", True),
+        ("Es muss nicht flach sein, Anstiege und Abstiege sind OK.", False),
+        ("Möglichst wenig Steigung. Tag 2 bitte kürzer", False),
+    ],
+)
+def test_shorter_climbs(text: str, wanted: bool) -> None:
+    assert shorter_climbs(prompt(text)) is wanted
+
+
+async def test_hiking_time_only_for_hikes() -> None:
+    def ctx(*transports: str) -> Any:
+        calls = [ToolCallPart("plan_route", {"transport": transport}) for transport in transports]
+        return SimpleNamespace(messages=[*prompt("Tour"), ModelResponse(parts=calls)])
+
+    tool: Any = object()
+    assert await offer_hiking_time(ctx("cycling"), tool) is None
+    assert await offer_hiking_time(ctx("cycling", "hiking"), tool) is tool
+    assert await offer_hiking_time(ctx(), tool) is tool
+
+
 def tour(*km: float, reached: bool = True) -> AdventurePlan:
     """Plan nach Norden mit diesen Etappen; ohne `reached` liegt das Ziel 50 km hinter der letzten Etappe."""
     plan: dict[str, Any] = make_plan(days=len(km), accommodation="camping") | {
@@ -144,6 +196,32 @@ def test_stages_must_match_daily_distance() -> None:
     check_daily_distance(context(361, "Neckarradweg"), uneven)  # kein Wunsch
     # Drei Tage gewünscht, die Tagesdistanz passt nicht dazu
     check_daily_distance(context(361, NECKAR + " Ich habe drei Tage Zeit."), tour(120, 120, 121))
+
+
+def test_steep_stages_must_be_shorter() -> None:
+    def ctx(text: str, *km: float, climb: int) -> SimpleNamespace:
+        ctx = context(sum(km), text)
+        segments = [{"distance_km": value, "long_climbs_m": climb if i == 1 else 0} for i, value in enumerate(km)]
+        ctx.messages[-1].parts[0].content["segments"] = segments
+        return ctx
+
+    with pytest.raises(ModelRetry, match=r"Tag 2 \(78 km, 700 Hm in langen.*auf steilen Abschnitten weniger"):
+        check_daily_distance(ctx(CLIMBS, 69, 78, 70, climb=700), tour(69, 78, 70))
+    check_daily_distance(ctx(CLIMBS, 69, 78, 70, climb=100), tour(69, 78, 70))
+    # Ohne den Wunsch zählt nur die Strecke
+    check_daily_distance(ctx("Täglich 60 bis 75 km", 69, 78, 70, climb=700), tour(69, 78, 70))
+    check_daily_distance(ctx(CLIMBS, 69, 38, 70, climb=1000), tour(69, 38, 70))  # kurz, weil steil
+
+
+def test_long_climbs_ignore_noise() -> None:
+    def climbs(*heights: float) -> list[float]:
+        return long_climbs([[48.0 + i * 0.01, 9.0, height] for i, height in enumerate(heights)])
+
+    assert climbs(*[500, 560] * 20)[-1] == 0  # viele kleine Wellen
+    # Zählt ab dem Fuß des Anstiegs und über eine kleine Senke hinweg
+    assert climbs(500, 480, 540, 600, 570, 700, 500) == [0, 0, 60, 120, 120, 220, 220]
+    assert climbs(500, 700, 500, 800)[-1] == 500  # zwei Anstiege
+    assert long_climbs([[48.0, 9.0], [48.1, 9.0]]) == [0, 0]  # ohne Höhendaten
 
 
 def test_rail_only() -> None:

@@ -54,7 +54,17 @@ from app.agent.tools.routing import (
     plan_route,
     wants_circumnavigation,
 )
-from app.agent.tools.stages import CALENDAR_DATE, FIXED_DURATION, RELATIVE_START, daily_distance, fixed_days, user_texts
+from app.agent.tools.stages import (
+    CALENDAR_DATE,
+    FIXED_DURATION,
+    RELATIVE_START,
+    STEEP_STAGE_M,
+    daily_distance,
+    effort,
+    fixed_days,
+    shorter_climbs,
+    user_texts,
+)
 from app.agent.tools.sun import sun_times
 from app.agent.tools.transit import find_train_connections, wants_rail_only
 from app.agent.tools.weather import get_weather
@@ -459,6 +469,23 @@ def mentions_public_transport(ctx: RunContext[AgentDeps]) -> bool:
 def wants_train_search(ctx: RunContext[AgentDeps]) -> bool:
     """Nennt der Nutzer in diesem Abenteuer Bahn, Bus bzw. ÖPNV?"""
     return user_mentions(ctx, PUBLIC_TRANSPORT_WORDS) or user_mentions(ctx, TRAIN_SEARCH_WORDS)
+
+
+async def offer_hiking_time(ctx: RunContext[AgentDeps], tool_def: ToolDefinition) -> ToolDefinition | None:
+    """Gehzeiten nur für Wanderungen: In Abenteuer 333 berechnete der Planer sie für sieben Radetappen (20 h je 72 km).
+
+    Es zählt die zuletzt in Recherche bzw. Route verwendete Fortbewegungsart; ohne eine bleibt das Tool verfügbar.
+    """
+    for message in reversed(ctx.messages):
+        for part in reversed(message.parts if isinstance(message, ModelResponse) else []):
+            if isinstance(part, ToolCallPart) and part.tool_name in ("research_knowledge", "plan_route"):
+                try:
+                    transport = part.args_as_dict().get("transport")
+                except ValueError:  # ungültiges JSON des Modells
+                    continue
+                if transport:
+                    return tool_def if transport == TransportMode.hiking else None
+    return tool_def
 
 
 async def offer_train_search(ctx: RunContext[AgentDeps], tool: ToolDefinition) -> ToolDefinition | None:
@@ -1205,7 +1232,8 @@ def check_daily_distance(ctx: RunContext[AgentDeps], output: AdventurePlan) -> N
     """Etappen liegen etwa bei der gewünschten Tagesdistanz; einmal je Lauf zurück.
 
     Abenteuer 285: 36 / 36 / 97 / 91 / 101 km statt "täglich 65 - 75km". Die letzte Etappe darf kürzer sein. Ändert
-    der Nutzer einen fertigen Plan ("Tag 2 kürzer"), gilt die frühere Tagesdistanz nicht mehr streng.
+    der Nutzer einen fertigen Plan ("Tag 2 kürzer"), gilt die frühere Tagesdistanz nicht mehr streng. Wünscht er bei
+    steilen Abschnitten kürzere Etappen, zählt der Anstieg mit (Abenteuer 334: 83 km mit 1013 Hm).
     """
     wish = daily_distance(current_run(ctx))
     earlier = ctx.messages[: len(ctx.messages) - len(current_run(ctx))]
@@ -1219,21 +1247,33 @@ def check_daily_distance(ctx: RunContext[AgentDeps], output: AdventurePlan) -> N
         wish = daily_distance(ctx.messages)
     if wish is None or len(output.stages) < 2 or output_rejected(ctx, "final_plan", DAILY_DISTANCE_HINT):
         return
-    total = sum(stage.distance_km for stage in output.stages)
+    climbs = shorter_climbs(ctx.messages)
+    by_length = {
+        segment["distance_km"]: segment.get("long_climbs_m", 0)
+        for result in (route_results(ctx) if climbs else [])
+        if result.get("route_id") in output.route_ids
+        for segment in result.get("segments", [])
+    }
+    climbed = [by_length.get(stage.distance_km, 0) for stage in output.stages]
+    efforts = [effort(stage.distance_km, climb) for stage, climb in zip(output.stages, climbed, strict=True)]
+    total = sum(efforts)
     days = fixed_days(ctx.messages)
     if days and not wish.shortest <= total / days <= wish.longest:
         return  # feste Dauer und Tagesdistanz passen nicht zusammen
     wrong = [
-        f"Tag {stage.day} ({stage.distance_km:g} km)"
-        for stage in output.stages
-        if stage.distance_km > wish.longest or (stage.distance_km < wish.shortest and stage is not output.stages[-1])
+        f"Tag {stage.day} ({stage.distance_km:g} km" + (f", {climb} Hm in langen Anstiegen)" if climb else ")")
+        for stage, needed, climb in zip(output.stages, efforts, climbed, strict=True)
+        if needed > wish.longest
+        or (climb >= STEEP_STAGE_M and stage.distance_km > wish.high)
+        or (needed < wish.shortest and stage is not output.stages[-1])
     ]
     if not wrong:
         return
     stops = next((r["suggested_stops"] for r in reversed(route_results(ctx)) if r.get("suggested_stops")), [])
     advice = "; ".join(f"Tag {s['day']} bei km {s['km']} (lat {s['lat']}, lon {s['lon']})" for s in stops)
     raise ModelRetry(
-        f"{DAILY_DISTANCE_HINT}: {', '.join(wrong)}; gewünscht sind {wish}. "
+        f"{DAILY_DISTANCE_HINT}: {', '.join(wrong)}; gewünscht sind {wish}"
+        + (", auf steilen Abschnitten weniger. " if climbs else ". ")
         + (f"Nimm diese Etappenenden: {advice}. " if advice else "Teile die Strecke gleichmäßig auf. ")
         + "Wähle je Etappenende genau eine Unterkunft in der Nähe (schon gefundene weiterverwenden, sonst "
         "`find_accommodation`), rufe `plan_route` mit Start, diesen Unterkünften und Ziel auf (gleicher route_name) und "
@@ -1508,7 +1548,7 @@ def build_agent() -> Agent[AgentDeps, PlannerOutput]:
         tools=[
             Tool(geocode),
             Tool(plan_route),
-            Tool(estimate_hiking_time),
+            Tool(estimate_hiking_time, prepare=offer_hiking_time),
             Tool(get_weather),
             Tool(find_accommodation),
             Tool(plan_hut_tour),
