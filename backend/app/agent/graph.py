@@ -10,6 +10,7 @@
   erkennt fachfremde Nachrichten und Fragen zum Innenleben (Code, Anweisungen, Datenspeicherung); die beantwortet
   `reject_off_topic` mit einer festen Absage, ohne Planer.
 - `prefetch_geocode` / `prefetch_research`: führen `geocode` bzw. `research_knowledge` ohne Planer-Runde aus.
+  Nach dem Geocoding holt `prefetch_geocode` bei einer neuen Tour mit Startdatum auch das Wetter (`get_weather`).
 - `planner`: Der PydanticAI-Planer; Vorab-Aufrufe stehen als gewöhnliche Tool-Aufrufe in seinem Verlauf, so wirken
   Validatoren, gespeicherter Verlauf und Evaluation unverändert. Er kann jedes Tool trotzdem selbst aufrufen.
 - `finish_*`: Nachbearbeitung je nach Art des Ergebnisses.
@@ -20,9 +21,11 @@ Laufzeit-Kontext statt im State.
 """
 
 import asyncio
+import datetime as dt
 import json
 import logging
 import operator
+import re
 import socket
 import uuid
 from types import SimpleNamespace
@@ -62,17 +65,26 @@ from pydantic_ai.exceptions import (
 )
 
 from app.agent.deps import AgentDeps
-from app.agent.intake import Prefetch, plan_prefetch
+from app.agent.intake import Prefetch, conversation_context, plan_prefetch
 from app.agent.plan_schema import AdventurePlan, ClarificationQuestion, TextAnswer, TrainTripPlan
 from app.agent.planner import PlannerOutput, planner_agent
+from app.agent.tools.common import haversine_km
 from app.agent.tools.geocode import geocode
 from app.agent.tools.research import research_knowledge
+from app.agent.tools.stages import parse_days
 from app.agent.tools.transit import format_train_queries
+from app.agent.tools.weather import FORECAST_HORIZON_DAYS, get_weather
 
 logger = logging.getLogger(__name__)
 
 RESULT_PREVIEW_CHARS = 600
 USAGE_LIMITS = UsageLimits(request_limit=40)
+# Reihenfolge der Vorab-Aufrufe im Verlauf des Planers
+PREFETCH_ORDER = ("geocode", "get_weather", "research_knowledge")
+MAX_WEATHER_DAYS = 14  # Obergrenze von get_weather
+# Liegen erster und letzter Ort näher beieinander, genügt eine Wetterabfrage (km Luftlinie)
+SAME_WEATHER_KM = 25.0
+ONE_NIGHT = re.compile(r"\beine[rn]?\s+übernachtung\b", re.IGNORECASE)
 
 # Statt "Request timed out": Meist war die Internet- bzw. DNS-Verbindung kurz weg (z. B. nach dem Ruhezustand oder
 # einem WLAN-Wechsel), dann scheitern Sprachmodell und Tools gleichzeitig ("Temporary failure in name resolution")
@@ -224,11 +236,68 @@ async def _run_prefetched(runtime: Runtime[AgentDeps], tool_name: str, args: Bas
     return call
 
 
+class WeatherQuery(BaseModel):
+    """Argumente für get_weather (app.agent.tools.weather)."""
+
+    lat: float
+    lon: float
+    start_date: dt.date
+    days: int
+
+
+def weather_days(texts: list[str], start: dt.date, today: dt.date, overnight: bool) -> int:
+    """Tage für den Wetter-Vorabruf: genannte Dauer, sonst bei mehrtägigen Touren bis zum Ende der Vorhersage.
+
+    Die Dauer steht oft erst nach der Routenplanung fest; überzählige Tage ignoriert der Planer.
+    """
+    for text in reversed(texts):
+        if days := parse_days(text):
+            return min(days, MAX_WEATHER_DAYS)
+        if ONE_NIGHT.search(text):
+            return 2
+    if not overnight:
+        return 1
+    horizon = today + dt.timedelta(days=FORECAST_HORIZON_DAYS - 1)
+    if start > horizon:
+        return FORECAST_HORIZON_DAYS
+    return max(2, (horizon - start).days + 1)
+
+
+def weather_queries(state: PlannerState, geocoded: list[PrefetchedCall], today: dt.date) -> list[WeatherQuery]:
+    """Wetter am ersten und letzten Ort einer neuen Tour; leer ohne Tour, Startdatum oder gefundene Orte.
+
+    gpt-4.1-mini vergaß `get_weather` in gut der Hälfte der Läufe; check_weather ließ den ganzen Plan dann neu
+    schreiben (etwa 20 s). Der erste Ort kann bei einer Anreise mit der Bahn der Wohnort sein, deshalb auch der letzte.
+    """
+    prefetch = state["prefetch"]
+    start, research = prefetch.start_date, prefetch.research
+    if research is None or start is None or start < today:
+        return []
+    points = [
+        (call["result"][0]["lat"], call["result"][0]["lon"])
+        for call in geocoded
+        if isinstance(call["result"], list) and call["result"]
+    ]
+    if not points:
+        return []
+    chosen = points[:1]
+    if haversine_km(*points[0], *points[-1]) > SAME_WEATHER_KM:
+        chosen.append(points[-1])
+    texts = [*conversation_context(state.get("history_json") or []).user_messages, state["message"]]
+    days = weather_days(texts, start, today, research.accommodation_type is not None)
+    return [WeatherQuery(lat=lat, lon=lon, start_date=start, days=days) for lat, lon in chosen]
+
+
 async def prefetch_geocode(state: PlannerState, runtime: Runtime[AgentDeps]) -> PlannerState:
-    """Sucht die Orte aus dem Intake (Nominatim drosselt selbst auf 1 Anfrage/s)."""
+    """Sucht die Orte aus dem Intake (Nominatim drosselt selbst auf 1 Anfrage/s), danach das Wetter dort.
+
+    Beides in einem Knoten: Als eigener Schritt nach dem Geocoding liefe das Wetter nicht mehr parallel zur Recherche.
+    """
     places = state["prefetch"].places
     calls = await asyncio.gather(*(_run_prefetched(runtime, "geocode", place, geocode) for place in places))
-    return {"prefetched": list(calls)}
+    queries = weather_queries(state, list(calls), runtime.context.today)
+    weather = await asyncio.gather(*(_run_prefetched(runtime, "get_weather", q, get_weather) for q in queries))
+    return {"prefetched": [*calls, *weather]}
 
 
 async def prefetch_research(state: PlannerState, runtime: Runtime[AgentDeps]) -> PlannerState:
@@ -243,8 +312,8 @@ def planner_history(state: PlannerState) -> tuple[str | None, list[ModelMessage]
     Aufrufen und ihren Ergebnissen, als hätte der Planer sie selbst ausgeführt; er läuft dann ohne neuen Prompt."""
     history_json = state.get("history_json")
     history = ModelMessagesTypeAdapter.validate_python(history_json) if history_json else []
-    # Feste Reihenfolge (Orte vor Recherche), unabhängig davon, welcher parallele Knoten zuerst fertig war
-    prefetched = sorted(state.get("prefetched") or [], key=lambda c: c["tool_name"] != "geocode")
+    # Feste Reihenfolge (Orte, Wetter, Recherche), unabhängig davon, welcher parallele Knoten zuerst fertig war
+    prefetched = sorted(state.get("prefetched") or [], key=lambda c: PREFETCH_ORDER.index(c["tool_name"]))
     if not prefetched:
         return state["message"], history or None
     history += [

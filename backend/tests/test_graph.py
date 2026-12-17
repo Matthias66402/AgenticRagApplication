@@ -16,7 +16,14 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.test import TestModel
 
 from app.agent.deps import AgentDeps
-from app.agent.graph import INTERNAL_MESSAGE, NETWORK_ERROR_MESSAGE, OFF_TOPIC_MESSAGE, planner_graph
+from app.agent.graph import (
+    INTERNAL_MESSAGE,
+    NETWORK_ERROR_MESSAGE,
+    OFF_TOPIC_MESSAGE,
+    planner_graph,
+    weather_days,
+    weather_queries,
+)  # fmt: skip
 from app.agent.intake import Prefetch, conversation_context, intake_agent, intake_prompt, plan_prefetch
 from app.agent.plan_schema import TransportMode
 from app.agent.planner import failed_check, planner_agent
@@ -484,3 +491,72 @@ async def test_runner_keeps_partial_outcome_when_client_disconnects(deps: AgentD
                 break
     assert outcome.text.startswith("Moment")
     assert outcome.question is None and outcome.history_json is None and outcome.error is None
+
+
+@pytest.mark.parametrize(
+    ("text", "start", "overnight", "days"),
+    [
+        ("dreitägige Radtour", dt.date(2026, 12, 18), True, 3),
+        ("mit einer Übernachtung in Bremerhaven", dt.date(2026, 12, 18), True, 2),
+        ("Tagestour nach Leer", dt.date(2026, 12, 18), False, 1),
+        ("täglich 65 - 75km", dt.date(2026, 12, 18), True, 6),  # bis zum Ende der Vorhersage (23.12.)
+        ("täglich 65 - 75km", dt.date(2026, 12, 23), True, 2),
+        ("täglich 65 - 75km", dt.date(2027, 7, 15), True, 7),  # Klimawerte
+        ("drei Wochen nach Rom", dt.date(2027, 7, 15), True, 14),
+    ],
+)
+def test_weather_days(text: str, start: dt.date, overnight: bool, days: int) -> None:
+    assert weather_days([text], start, dt.date(2026, 12, 17), overnight) == days
+
+
+def test_weather_queries_only_for_new_tours() -> None:
+    """Wetter vorab am ersten und letzten Ort, aber nicht bei Bahnauskunft, ohne Startdatum oder ohne Treffer."""
+    today, start = dt.date(2026, 12, 17), dt.date(2026, 12, 18)
+
+    def found(lat: float, lon: float) -> Any:
+        return {"tool_call_id": "g", "tool_name": "geocode", "args": {}, "result": [{"lat": lat, "lon": lon}]}
+
+    def state(**prefetch: Any) -> Any:
+        return {"message": "Mit einer Übernachtung", "prefetch": Prefetch.model_validate(prefetch)}
+
+    research = {"region": "Oldenburg", "transport": "cycling", "accommodation_type": "hotel"}
+    tour = state(research=research, start_date=start)
+    oldenburg, leer, nearby = found(53.148, 8.213), found(53.233, 7.457), found(53.14, 8.21)
+    queries = weather_queries(tour, [oldenburg, leer], today)
+    assert [(q.lat, q.lon, q.start_date, q.days) for q in queries] == [
+        (53.148, 8.213, start, 2), (53.233, 7.457, start, 2),
+    ]  # fmt: skip
+    assert len(weather_queries(tour, [oldenburg, nearby], today)) == 1  # Rundtour
+    failed = oldenburg | {"result": {"error": "nicht erreichbar"}}
+    assert weather_queries(tour, [failed], today) == []
+    assert weather_queries(state(start_date=start), [oldenburg, leer], today) == []  # Bahnauskunft
+    assert weather_queries(state(research=research), [oldenburg], today) == []
+    assert weather_queries(state(research=research, start_date="2026-12-01"), [oldenburg], today) == []
+
+
+@respx.mock
+async def test_prefetched_weather_satisfies_planner(deps: AgentDeps, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Der Plan geht ohne eigenen get_weather-Aufruf und ohne Zurückweisung durch check_weather durch."""
+    respx.get(geocode_module.NOMINATIM_URL).respond(json=[GARMISCH])
+    geocode_module._cache.clear()
+
+    async def researched(*_: Any, **__: Any) -> dict[str, Any]:
+        return {"region_notes": ["Testregion"], "queries": ["a", "b"], "documents": ["Testquelle"]}
+
+    monkeypatch.setattr("app.agent.graph.research_knowledge", researched)
+    plan = make_plan()
+    with (
+        intake_finds(
+            {"place_name": "Garmisch-Partenkirchen", "country_codes": "de"},
+            research={"region": "Garmisch", "transport": "hiking", "accommodation_type": None, "extra_topic": None},
+            start_date=plan["start_date"],
+        ),
+        planner_agent.override(model=scripted_model(("final_plan", plan))),
+    ):
+        _, outcome = await collect("Tageswanderung morgen ab Garmisch", deps)
+    assert outcome.error is None and outcome.plan is not None
+    assert outcome.validator_retries == []
+    weather = next(call for call in outcome.tool_calls if call["tool"] == "get_weather")
+    assert weather["args"] == {"lat": 47.49, "lon": 11.09, "start_date": plan["start_date"], "days": 1}
+    assert weather["failed"] is False
+    assert sorted(call["tool"] for call in outcome.tool_calls) == ["geocode", "get_weather", "research_knowledge"]

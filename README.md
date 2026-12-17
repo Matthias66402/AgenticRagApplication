@@ -83,7 +83,7 @@ In GitHub Actions prüft `.github/workflows/lint.yml` das Backend mit Ruff, `.gi
 
 Ausführliche Erklärung mit Code-Verweisen: [docs/agentic-rag.md](docs/agentic-rag.md)
 
-**Ablauf als Graph** (`backend/app/agent/graph.py`, LangGraph): Zuerst bestimmt ein kleines Modell im Knoten `intake` (`backend/app/agent/intake.py`), was der Planer für diese Nachricht sicher braucht, etwa Orte und Startdatum. Danach laufen Geocoding und Recherche in der Wissensbasis parallel als Vorab-Knoten, ohne eigene Planer-Runde. Ihre Ergebnisse stehen als gewöhnliche Tool-Aufrufe im Verlauf des Planers, der jedes Tool trotzdem selbst aufrufen kann. Am Ende bereitet je ein Knoten Plan, Rückfrage, Antwort oder Fehler auf.
+**Ablauf als Graph** (`backend/app/agent/graph.py`, LangGraph): Zuerst bestimmt ein kleines Modell im Knoten `intake` (`backend/app/agent/intake.py`), was der Planer für diese Nachricht sicher braucht, etwa Orte und Startdatum. Danach laufen Geocoding und Recherche in der Wissensbasis parallel als Vorab-Knoten, ohne eigene Planer-Runde; steht bei einer neuen Tour das Startdatum fest, kommt nach dem Geocoding gleich das Wetter dazu. Ihre Ergebnisse stehen als gewöhnliche Tool-Aufrufe im Verlauf des Planers, der jedes Tool trotzdem selbst aufrufen kann. Am Ende bereitet je ein Knoten Plan, Rückfrage, Antwort oder Fehler auf.
 
 `backend/app/agent/planner.py`
 
