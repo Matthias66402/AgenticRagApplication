@@ -878,7 +878,8 @@ async def test_route_without_name_after_named_route_gets_hint(ctx) -> None:
     await add_test_route()
     respx.get(BROUTER_URL).mock(side_effect=brouter_echo)
     respx.post(url__startswith="https://api.heigit.org/openrouteservice/").respond(status_code=503)
-    ctx.messages = [ModelRequest(parts=[UserPromptPart(content="Auf dem Testradweg")])]
+    # klein geschrieben: plan_route erkennt den Namen nicht und kann ihn nicht selbst ergänzen
+    ctx.messages = [ModelRequest(parts=[UserPromptPart(content="Auf dem testradweg")])]
     await plan_route(ctx, [START, END], TransportMode.cycling, "Testweg")
     stage = Coordinate(lat=53.0, lon=8.2)
     result = await plan_route(ctx, [START, stage, END], TransportMode.cycling)
@@ -1636,3 +1637,32 @@ async def test_second_way_named_by_user_is_added(ctx, monkeypatch) -> None:
     result = await plan_route(ctx, [START, END], TransportMode.cycling, "Testradweg")
     assert loaded == ["Nebenradweg", "Testradweg"]
     assert result["named_route"]["routes"] == ["Testweg"]  # der ergänzte Weg fehlt im Kartendienst: kein Fehler
+
+
+@respx.mock
+async def test_way_named_by_user_is_used_without_route_name(ctx) -> None:
+    """Abenteuer 333: Via Claudia Augusta gewünscht, aber ohne route_name über den Brenner geroutet."""
+    await add_test_route()
+    respx.get(BROUTER_URL).mock(side_effect=brouter_echo)
+    respx.post(ORS_URL.format(profile="cycling-regular")).respond(status_code=503)
+    ctx.messages = [ModelRequest(parts=[UserPromptPart(content="Ich möchte den Testradweg fahren")])]
+    result = await plan_route(ctx, [START, END], TransportMode.cycling)
+    assert result["named_route"]["routes"] == ["Testweg"]
+    assert "route_name „Testradweg“ ergänzt" in result["note"] and ctx.deps.route_calls == 1
+    # Dieselbe Tour mit Etappenort folgt ihm auch, der Rückweg nicht
+    stop = Coordinate(lat=53.0, lon=8.25)
+    assert "named_route" in await plan_route(ctx, [START, stop, END], TransportMode.cycling)
+    assert "named_route" not in await plan_route(ctx, [END, START], TransportMode.cycling)
+
+
+@respx.mock
+async def test_unknown_way_named_by_user_is_reported(ctx, monkeypatch) -> None:
+    async def load_route_graph(*args):
+        return "Kein Fernweg gefunden"
+
+    monkeypatch.setattr(routing, "load_route_graph", load_route_graph)
+    respx.get(BROUTER_URL).mock(side_effect=brouter_echo)
+    respx.post(ORS_URL.format(profile="cycling-regular")).respond(status_code=503)
+    ctx.messages = [ModelRequest(parts=[UserPromptPart(content="Ich möchte den Fantasieradweg fahren")])]
+    result = await plan_route(ctx, [START, END], TransportMode.cycling)
+    assert "route_id" in result and "folgt „Fantasieradweg“ nicht" in result["note"]

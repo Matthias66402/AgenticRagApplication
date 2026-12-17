@@ -79,6 +79,14 @@
       "distance_km": [120, 145]
     },
     {
+      "id": "rad-via-claudia-augusta",
+      "message": "Ich möchte eine Alpen-Radtour machen und die Via-Claudia-Augusta fahren. Starten möchte ich in  Augsburg, enden in Verona. Starten möchte ich am 15.09.2027 und täglich zwischen 60 und 75km fahren. Auf langen steilen Abschnitten etwas weniger. Übernachten vorwiegend auf Campingplätzen, wenn nicht verfügbar in Hostels oder günstigen Hotels.",
+      "expected_output": "final_plan",
+      "transport": "cycling",
+      "named_routes": ["Via Claudia Augusta"],
+      "distance_km": [530, 620]
+    },
+    {
       "id": "rad-rundtour-anderer-rueckweg",
       "message": "Ich möchte kommenden Samstag ab 10:00 Uhr mit dem Rad eine Rundtour ab Oldenburg unternehmen. Sie soll über Bad Zwischenahn gehen, einen anderen Rückweg nehmen und ca. 60 km betragen. Ich möchte Hauptstraßen weitgehend meiden.",
       "expected_output": "final_plan",

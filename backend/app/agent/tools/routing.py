@@ -28,6 +28,7 @@ from app.agent.tools.named_route import (
     load_route_graph,
     merge_graphs,
     missing_route_names,
+    named_way,
     normalize,
     off_route_message,
     route_ends,
@@ -411,7 +412,8 @@ ROUTERS = {"ors": _route_ors, "brouter": _route_brouter}
 # Nennt der Nutzer einen Fernweg ("auf dem Nordseeradweg", "Elberadweg", "EV12"), will er dessen Verlauf auch dort,
 # wo er ein Umweg ist. Ohne solche Nennung ("entlang des Jadebusens") ist der Fernweg nur Mittel zum Zweck.
 ROUTE_NAMED = re.compile(
-    r"(rad|fern|wander|höhen|küsten)weg|rad(fern)?route|\bsteig\b|\b(EV|D|GR|E)\s?\d+\b", re.IGNORECASE
+    r"(rad|fern|wander|höhen|küsten)weg|rad(fern)?route|\bsteig\b|\b(EV|D|GR|E)\s?\d+\b|(?-i:\bVia[ -][A-ZÄÖÜ])",
+    re.IGNORECASE,
 )
 
 
@@ -494,6 +496,26 @@ def computed_route(
                     "Übernimm diese route_id und die Werte aus `segments` und plane weiter, ohne `plan_route`."
                 }
     return None
+
+
+def way_to_add(ctx: RunContext[AgentDeps], waypoints: list[Coordinate]) -> str | None:
+    """Vom Nutzer genannter Fernweg, den das Modell in `plan_route` weggelassen hat.
+
+    Abenteuer 333: "die Via-Claudia-Augusta fahren" wurde ohne route_name geroutet, also über Mittenwald und den
+    Brenner statt über Fernpass und Reschen. Gibt es schon eine Route am Fernweg, dann nur für dieselbe Tour mit
+    Etappenorten: Ein Rückweg darf ihn auslassen.
+    """
+    start, end = waypoints[0], waypoints[-1]
+    if haversine_km(start.lat, start.lon, end.lat, end.lon) <= LOOP_END_KM:
+        return None
+    if ctx.deps.named_route and not any(
+        entry["names"]
+        and haversine_km(start.lat, start.lon, entry["waypoints"][0].lat, entry["waypoints"][0].lon) <= REUSE_KM
+        and haversine_km(end.lat, end.lon, entry["waypoints"][-1].lat, entry["waypoints"][-1].lon) <= REUSE_KM
+        for entry in ctx.deps.computed_routes
+    ):
+        return None
+    return named_way(user_texts(getattr(ctx, "messages", None)))
 
 
 def rides_home_by_train(ctx: RunContext[AgentDeps], waypoints: list[Coordinate]) -> bool:
@@ -825,6 +847,7 @@ async def plan_route(
             "jetzt mit der am besten passenden berechneten Route aus (deren route_id und segments) und nenne "
             "Abweichungen vom Wunsch in den Notizen. Passt keine, frage den Nutzer mit `ask_user`."
         )
+    way_note = ""
     added_names: list[str] = []
     if route_name and transport in ROUTE_TYPES:
         added_names = missing_route_names(route_name, user_texts(getattr(ctx, "messages", None)))
@@ -837,6 +860,19 @@ async def plan_route(
                 "Diese Strecke fährt der Nutzer mit der Bahn zurück, dafür braucht es keine Route. Die Verbindung ist "
                 "schon gesucht; nimm sie in `return_journey` auf und plane mit der berechneten Route der Tour weiter."
             )
+        if not route_name and transport in ROUTE_TYPES and (way := way_to_add(ctx, waypoints)):
+            hinted = ctx.deps.route_ends_hinted
+            found = await plan_route(ctx, waypoints, transport, way, avoid_main_roads)
+            ctx.deps.route_calls -= 1  # zählt wie ein Aufruf
+            if "named_route" in found:
+                added = f"route_name „{way}“ ergänzt, weil der Nutzer diesen Fernweg nennt; gib ihn künftig mit an."
+                return found | {"note": f"{added} {found.get('note', '')}".strip()}
+            if ctx.deps.route_ends_hinted != hinted:
+                return found  # Start bzw. Ziel nicht an den Enden des gewünschten Fernwegs
+            way_note = (
+                f"Diese Route folgt „{way}“ nicht, den der Nutzer nennt: kein Verlauf gefunden oder zu weit entfernt. "
+                "Beschreibe sie im Plan nicht als dessen Verlauf und sag dem Nutzer, dass sie davon abweicht."
+            )
     requested = waypoints
     chain = ROUTING_CHAIN.get(transport)
     if chain is None:
@@ -848,7 +884,7 @@ async def plan_route(
     route: RouteData | None = None
     label = ""
     problems: list[str] = []
-    notes: list[str] = []
+    notes: list[str] = [way_note] if way_note else []
     named_route: dict[str, Any] | None = None
     direct: tuple[RouteData | None, str, list[str]] | None = None
     main_roads: dict[str, Any] | None = None

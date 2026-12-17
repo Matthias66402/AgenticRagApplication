@@ -204,6 +204,42 @@ def missing_route_names(route_name: str, texts: list[str]) -> list[str]:
     return []
 
 
+# Eigenname eines Fernwegs in einer Nachricht. "Via" nur groß und mit großem Folgewort (nicht "via Bremen")
+WAY_NAME = re.compile(
+    r"\bVia[ -][A-ZÄÖÜ]\w+(?:[ -][A-ZÄÖÜ]\w+)?"
+    r"|\b[A-ZÄÖÜ][\w-]{2,}?-?(?:[Rr]adfernweg|[Ff]ernradweg|[Rr]adwanderweg|[Rr]adweg|[Rr]adroute|[Ww]anderweg|[Hh]öhenweg"
+    r"|[Ff]ernweg)(?=e?s?\b)"
+    r"|\b(?!Bahnsteig|Bürgersteig)[A-ZÄÖÜ]\w{2,}steig(?=s?\b)|\b(?:EV|EuroVelo) ?\d+\b"
+)
+# "Radfernweg", "Fahrradroute": irgendein Weg, kein Name
+GENERIC_WAY = re.compile(r"(?:fahr|rad|fern|wander|haupt|rund)+(?:weg|route)", re.IGNORECASE)
+WAY_REJECTED = re.compile(r"\b(nicht|kein\w*|ohne|statt|anstatt|abseits|\w*meiden|verlassen)\b", re.IGNORECASE)
+
+
+def named_way(texts: list[str]) -> str | None:
+    """Fernweg(e), denen die Tour laut Nutzer folgen soll, als `route_name`; None, wenn keiner eindeutig genannt ist.
+
+    Es zählt die letzte Nachricht dazu. Mehrere Wege nur, wenn sie zusammen genannt sind ("Hunte- und Weserradweg"),
+    sonst bliebe offen, welcher für welche Strecke gilt ("hin auf dem Hunteradweg, zurück auf dem Weserradweg").
+    """
+    for text in reversed(texts):
+        for sentence in re.split(r"[.!?]\s+|\n", text):
+            if WAY_REJECTED.search(sentence) and re.search(r"weg\b|wegs\b|route\b|steig\b|\bVia\b", sentence):
+                return None
+        joined = [split_route_names(match[0]) for match in JOINED_WAYS.finditer(text)]
+        rest = JOINED_WAYS.sub(" ", text)
+        single = {
+            normalize(match[0]): match[0] for match in WAY_NAME.finditer(rest) if not GENERIC_WAY.fullmatch(match[0])
+        }
+        if len(joined) + len(single) > 1:
+            return None
+        if joined:
+            return ", ".join(joined[0])
+        if single:
+            return next(iter(single.values()))
+    return None
+
+
 def short_name(tags: dict[str, str]) -> str:
     """Name ohne Abschnittsangabe: "D2 Ostseeküsten-Radweg - Abschnitt SH-Ost" → "D2 Ostseeküsten-Radweg"."""
     name = tags.get("name") or tags.get("ref") or ""

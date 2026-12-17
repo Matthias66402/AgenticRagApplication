@@ -28,7 +28,7 @@ from app.agent.planner import (
     check_tour_complete,
     rest_on_return_day,
 )  # fmt: skip
-from app.agent.tools.named_route import missing_route_names, split_route_names
+from app.agent.tools.named_route import missing_route_names, named_way, split_route_names
 from app.agent.tools.stages import DailyDistance, parse_daily_distance, parse_days, suggested_stops, tour_days
 from app.agent.tools.transit import find_train_connections, returns_on_first_day, wants_rail_only
 from app.config import get_settings
@@ -320,6 +320,28 @@ def test_split_route_names(text: str, names: list[str]) -> None:
 )
 def test_missing_route_names(given: str, texts: list[str], missing: list[str]) -> None:
     assert missing_route_names(given, texts) == missing
+
+
+@pytest.mark.parametrize(
+    ("texts", "way"),
+    [
+        (["Alpen-Radtour machen und die Via-Claudia-Augusta fahren. Starten in Augsburg"], "Via-Claudia-Augusta"),
+        (["die Via Claudia Augusta von Augsburg", "Tag 2 bitte kürzer"], "Via Claudia Augusta"),
+        (["gerne entlang des Hunte- und Weserradwegs, mit einer Übernachtung"], "Hunteradweg, Weserradweg"),
+        (["auf dem Elberadweg. Der Elberadweg ist schön"], "Elberadweg"),
+        (["auf dem Ostseeküsten-Radweg nach Kiel"], "Ostseeküsten-Radweg"),
+        (["auf dem Rennsteig wandern"], "Rennsteig"),
+        (["hin auf dem Hunteradweg und zurück auf dem Weserradweg"], None),
+        (["auf dem Elberadweg", "bitte doch nicht auf dem Radweg"], None),
+        (["nach Hamburg, aber ohne Elberadweg"], None),
+        (["mit dem Rad via Bremen nach Hamburg, möglichst auf Radwegen"], None),
+        (["auf einem Radfernweg oder einer Fahrradroute"], None),
+        (["Treffpunkt am Bahnsteig, dann auf einem Radweg"], None),
+        ([], None),
+    ],
+)
+def test_named_way(texts: list[str], way: str | None) -> None:
+    assert named_way(texts) == way
 
 
 async def test_no_train_search_within_town() -> None:
