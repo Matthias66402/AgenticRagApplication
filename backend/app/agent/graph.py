@@ -25,7 +25,6 @@ import datetime as dt
 import json
 import logging
 import operator
-import re
 import socket
 import uuid
 from types import SimpleNamespace
@@ -71,7 +70,7 @@ from app.agent.planner import PlannerOutput, planner_agent
 from app.agent.tools.common import haversine_km
 from app.agent.tools.geocode import geocode
 from app.agent.tools.research import research_knowledge
-from app.agent.tools.stages import parse_days
+from app.agent.tools.stages import ONE_NIGHT, parse_days
 from app.agent.tools.transit import format_train_queries
 from app.agent.tools.weather import FORECAST_HORIZON_DAYS, get_weather
 
@@ -84,7 +83,6 @@ PREFETCH_ORDER = ("geocode", "get_weather", "research_knowledge")
 MAX_WEATHER_DAYS = 14  # Obergrenze von get_weather
 # Liegen erster und letzter Ort näher beieinander, genügt eine Wetterabfrage (km Luftlinie)
 SAME_WEATHER_KM = 25.0
-ONE_NIGHT = re.compile(r"\beine[rn]?\s+übernachtung\b", re.IGNORECASE)
 
 # Statt "Request timed out": Meist war die Internet- bzw. DNS-Verbindung kurz weg (z. B. nach dem Ruhezustand oder
 # einem WLAN-Wechsel), dann scheitern Sprachmodell und Tools gleichzeitig ("Temporary failure in name resolution")

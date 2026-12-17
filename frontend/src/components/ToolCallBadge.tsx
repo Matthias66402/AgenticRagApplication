@@ -26,8 +26,11 @@ function describeArgs(call: ToolCall): string {
       return `${a.distance_km} km, +${a.ascent_m ?? 0} Hm`;
     case "sun_times":
       return String(a.date ?? "");
-    case "find_train_connections":
-      return `${a.from_name} → ${a.to_name}, ${a.date} ${a.arrive_by ? "an" : "ab"} ${String(a.time ?? "08:00").slice(0, 5)}`;
+    case "find_train_connections": {
+      // Rückreise am Starttag trotz Übernachtung: Das Backend sucht für den letzten Tourtag und nennt ihn im Ergebnis
+      const date = call.result?.match(/"searched_date": "(\d{4}-\d{2}-\d{2})"/)?.[1] ?? a.date;
+      return `${a.from_name} → ${a.to_name}, ${date} ${a.arrive_by ? "an" : "ab"} ${String(a.time ?? "08:00").slice(0, 5)}`;
+    }
     default:
       return "";
   }

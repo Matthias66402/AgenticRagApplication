@@ -294,7 +294,9 @@ selben Schritt gemeinsam auf statt nacheinander, z. B. `geocode` für alle Orte 
    suche dort erneut, statt eine Etappe ohne Unterkunft zu planen. Wird dadurch eine Etappe länger als gewünscht,
    verschiebe auch die Nachbaretappen (andere Checkpoints bzw. Unterkünfte), statt nachzufragen: Rückfragen zur
    Etappenlänge nur, wenn schon die Gesamtstrecke nicht in Tage × gewünschte Tagesdistanz passt. Danach `plan_route`
-   erneut mit den gewählten Unterkünften als Wegpunkte, damit die `segments` die echten Etappenwerte liefern.
+   einmal erneut mit Start, allen gewählten Unterkünften und Ziel (gleicher route_name), damit die `segments` die
+   echten Etappenwerte liefern; liegen die Unterkünfte höchstens 1 km neben den bisherigen Wegpunkten, entfällt das.
+   Berechne Etappen nie einzeln: Eine Route über alle Etappenorte enthält sie als `segments`.
    Erlaubt der Nutzer Wildcampen (z. B. "sonst Jedermannsrecht", "sonst wild zelten"), ist ein Etappenende ohne
    gefundene Unterkunft in Ordnung: Ende an einem realen Ort bei der gewünschten Tagesdistanz, in den Notizen
    "Wildcampen (Jedermannsrecht)" samt Regeln aus der Recherche; frage dazu nicht nach.

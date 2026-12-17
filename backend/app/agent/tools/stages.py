@@ -29,6 +29,7 @@ FIXED_DURATION = re.compile(
     r"(tägig(e[nmrs]?)?|tage|tages-?tour)\b",
     re.IGNORECASE,
 )
+ONE_NIGHT = re.compile(r"\beine[rn]?\s+übernachtung\b", re.IGNORECASE)
 # "In acht Tagen": Startdatum, sofern kein Datum genannt ist ("ab dem 3.5. in acht Tagen nach Bremen" ist die Dauer)
 RELATIVE_START = re.compile(
     r"\bin\s+(\d+|eine[mr]|zwei|drei|vier|fünf|sechs|sieben|acht|neun|zehn|elf|zwölf|\w+zehn)\s+(tag(en)?|wochen?)\b",
@@ -136,6 +137,16 @@ def parse_days(text: str) -> int | None:
 def fixed_days(messages: Sequence[ModelMessage] | None) -> int | None:
     """Zuletzt genannte feste Dauer in Tagen."""
     return next((days for text in reversed(user_texts(messages)) if (days := parse_days(text))), None)
+
+
+def tour_days(messages: Sequence[ModelMessage] | None) -> int | None:
+    """Wie fixed_days, erkennt aber auch "mit einer Übernachtung" (2 Tage)."""
+    for text in reversed(user_texts(messages)):
+        if days := parse_days(text):
+            return days
+        if ONE_NIGHT.search(text):
+            return 2
+    return None
 
 
 def points_at(geometry: list[list[float]], marks: list[float]) -> list[dict[str, float]]:

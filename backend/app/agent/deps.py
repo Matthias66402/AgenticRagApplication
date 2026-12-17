@@ -31,6 +31,8 @@ class AgentDeps:
     accommodation_searches: list[tuple[tuple[Any, ...], float, float, dict[str, Any]]] = field(default_factory=list)
     # `plan_route`-Aufrufe dieses Laufs (Obergrenze: routing.MAX_ROUTE_CALLS)
     route_calls: int = 0
+    # Berechnete Routen dieses Laufs (Wegpunkte, Optionen, Ergebnis); plan_route beantwortet Teilstrecken daraus
+    computed_routes: list[dict[str, Any]] = field(default_factory=list)
     # Name des Fernwegs, dem eine Route dieses Laufs überwiegend folgt
     named_route: str | None = None
     # Hinweis auf die Endpunkte des Fernwegs ("von der Quelle bis zur Mündung") schon gegeben; kommt einmal je Lauf

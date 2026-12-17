@@ -21,6 +21,7 @@ from app.agent.tools.routing import (
     ESTIMATE_ADVICE,
     ORS_URL,
     Coordinate,
+    computed_route,
     elevation_gain,
     estimate_hiking_time,
     loop_note,
@@ -1038,6 +1039,7 @@ async def test_plan_route_compares_named_route_with_direct_route(ctx) -> None:
     # Nordseeradweg" mit Etappenorten aus den checkpoints)
     ctx.messages = [ModelRequest(parts=[UserPromptPart(content="Von Emden auf dem Nordseeradweg nach Wilhelmshaven")])]
     brouter.reset()
+    ctx.deps.computed_routes.clear()  # neuer Lauf
     result = await plan_route(ctx, [COAST_START, COAST_END, back], TransportMode.cycling, "Testküsten-Radweg")
     assert "detour_legs" not in result["named_route"] and brouter.call_count == 1
     assert routing.user_named_route(SimpleNamespace(messages=[
@@ -1426,6 +1428,7 @@ async def test_route_suggests_stops_for_daily_distance(ctx) -> None:
     result = await plan_route(ctx, [START, END], TransportMode.cycling, "Testweg")
     assert "checkpoints" not in result["named_route"]
     assert len(result["suggested_stops"]) == 1 and "nur an diesen 1 Punkten" in result["note"]
+    ctx.deps.computed_routes.clear()  # sonst käme dasselbe Ergebnis zurück
     again = await plan_route(ctx, [START, END], TransportMode.cycling, "Testweg")
     assert "suggested_stops" not in again  # einmal je Lauf
 
@@ -1577,3 +1580,59 @@ async def test_train_connections_none_found_links_bahn(ctx) -> None:
     result = await find_train_connections(ctx, **TRANSIT_ARGS)
     assert "https://www.bahn.de/buchung/fahrplan/suche#" in result["error"]
     assert not ctx.deps.train_queries
+
+
+@respx.mock
+async def test_computed_route_is_reused_for_its_stages(ctx) -> None:
+    """Abenteuer 326: Etappen einer schon berechneten Route wurden siebenmal einzeln abgefragt."""
+    brouter = respx.get(BROUTER_URL).mock(side_effect=brouter_echo)
+    respx.post(ORS_URL.format(profile="cycling-regular")).respond(status_code=503)
+    cycling = TransportMode.cycling
+    full = await plan_route(ctx, [START, VIA, END], cycling)
+    calls = brouter.call_count
+    hotel = Coordinate(lat=VIA.lat + 0.004, lon=VIA.lon)  # 0,4 km neben dem Wegpunkt
+    for part, where in (([START, hotel], "Teilstück 1"), ([VIA, END], "Teilstück 2"), ([START, hotel, END], "1 bis 2")):
+        again = await plan_route(ctx, part, cycling)
+        assert again["route_id"] == full["route_id"] and where in again["hint"]
+    assert brouter.call_count == calls and "hint" not in full
+
+    # Wirklich andere Anfragen werden berechnet: weiter entfernter Ort, Gegenrichtung, andere Fortbewegungsart
+    away = Coordinate(lat=VIA.lat + 0.03, lon=VIA.lon)
+    for waypoints in ([START, away], [END, VIA], [START, END]):
+        assert (await plan_route(ctx, waypoints, cycling))["route_id"] != full["route_id"]
+    assert computed_route(ctx, [START, VIA], TransportMode.mtb, None, False) is None
+    # Wunsch nach einem Fernweg, dem die vorhandene Route nicht folgt
+    assert computed_route(ctx, [START, VIA], cycling, "Weserradweg", False) is None
+    ctx.deps.computed_routes[0]["names"] = {"hunteradweg", "weserradweg"}
+    assert computed_route(ctx, [START, VIA], cycling, "Hunte-Radweg", False) is not None
+
+
+@respx.mock
+async def test_no_route_for_the_train_ride_home(ctx) -> None:
+    """Abenteuer 326: Radroute Cuxhaven → Oldenburg, obwohl die Rückfahrt mit der Bahn schon gefunden war."""
+    respx.get(BROUTER_URL).mock(side_effect=brouter_echo)
+    respx.post(ORS_URL.format(profile="cycling-regular")).respond(status_code=503)
+    key = (END.lat, END.lon, START.lat, START.lon)
+    ctx.deps.train_queries[key] = {"result": {"connections": [{"departure": "x"}]}}
+    assert "route_id" in await plan_route(ctx, [START, VIA, END], TransportMode.cycling)  # Hinweg
+    assert "mit der Bahn zurück" in (await plan_route(ctx, [END, START], TransportMode.cycling))["error"]
+    ctx.deps.train_queries.clear()
+    assert "route_id" in await plan_route(ctx, [END, START], TransportMode.cycling)
+
+
+@respx.mock
+async def test_second_way_named_by_user_is_added(ctx, monkeypatch) -> None:
+    """Das Modell gab bei "Hunte- und Weserradweg" nur einen der beiden Wege an."""
+    await add_test_route()
+    respx.get(BROUTER_URL).mock(side_effect=brouter_echo)
+    load, loaded = routing.load_route_graph, []
+
+    async def load_route_graph(ctx, name, *args):
+        loaded.append(name)
+        return "Kein Fernweg gefunden" if name == "Nebenradweg" else await load(ctx, name, *args)
+
+    monkeypatch.setattr(routing, "load_route_graph", load_route_graph)
+    ctx.messages = [ModelRequest(parts=[UserPromptPart(content="Auf dem Neben- und Testradweg")])]
+    result = await plan_route(ctx, [START, END], TransportMode.cycling, "Testradweg")
+    assert loaded == ["Nebenradweg", "Testradweg"]
+    assert result["named_route"]["routes"] == ["Testweg"]  # der ergänzte Weg fehlt im Kartendienst: kein Fehler

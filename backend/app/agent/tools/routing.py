@@ -27,11 +27,13 @@ from app.agent.tools.named_route import (
     guide,
     load_route_graph,
     merge_graphs,
+    missing_route_names,
+    normalize,
     off_route_message,
     route_ends,
     split_route_names,
 )
-from app.agent.tools.stages import daily_distance, fixed_days, suggested_stops
+from app.agent.tools.stages import daily_distance, fixed_days, suggested_stops, user_texts
 
 ORS_URL = "https://api.heigit.org/openrouteservice/v2/directions/{profile}/geojson"
 BROUTER_URL = "https://brouter.de/brouter"
@@ -456,6 +458,58 @@ WHOLE_ROUTE = re.compile(
 # So viele `plan_route`-Aufrufe je Lauf, danach nur noch ein Fehler. 99 % der gespeicherten Läufe brauchten höchstens
 # 5; Abenteuer 284 suchte nach sieben Routen quer durch den Schwarzwald weiter, bis das Anfragelimit griff.
 MAX_ROUTE_CALLS = 8
+# So nah an einem Wegpunkt einer berechneten Route gilt ein angefragter als derselbe, z. B. Hotel statt Ortsmitte (km)
+REUSE_KM = 1.0
+# Bahnhof bzw. Ortsmitte statt Tourziel: so nah gelten Orte von Bahnfahrt und Route als gleich (km)
+TRAIN_END_KM = 5.0
+
+
+def computed_route(
+    ctx: RunContext[AgentDeps],
+    waypoints: list[Coordinate],
+    transport: TransportMode,
+    route_name: str | None,
+    avoid_main_roads: bool,
+) -> dict[str, Any] | None:
+    """Schon berechnete Route dieses Laufs, die diese Wegpunkte als aufeinanderfolgende Wegpunkte enthält.
+
+    Abenteuer 326: Nach der richtigen Route über Hunte- und Weserradweg (79 + 54 km) fragte gpt-4.1-mini dieselben
+    Etappen noch siebenmal einzeln ab; im Plan landete für Tag 1 die direkte Strecke abseits der Radwege (61 km).
+    """
+    wanted = {normalize(name) for name in split_route_names(route_name or "")}
+    for entry in reversed(ctx.deps.computed_routes):
+        if (entry["transport"], entry["avoid_main_roads"]) != (transport, avoid_main_roads):
+            continue
+        if not wanted <= entry["names"]:
+            continue
+        known = entry["waypoints"]
+        for first in range(len(known) - len(waypoints) + 1):
+            part = known[first : first + len(waypoints)]
+            if all(haversine_km(a.lat, a.lon, b.lat, b.lon) <= REUSE_KM for a, b in zip(part, waypoints, strict=True)):
+                last = first + len(waypoints) - 1
+                where = f"Teilstück {first + 1}" if last == first + 1 else f"die Teilstücke {first + 1} bis {last}"
+                return entry["result"] | {
+                    "hint": f"Schon berechnet, nichts Neues: Diese Strecke ist {where} (`segments`) der Route "
+                    f"{entry['result']['route_id']}. Die Route enthält alle Etappen; berechne sie nicht einzeln. "
+                    "Übernimm diese route_id und die Werte aus `segments` und plane weiter, ohne `plan_route`."
+                }
+    return None
+
+
+def rides_home_by_train(ctx: RunContext[AgentDeps], waypoints: list[Coordinate]) -> bool:
+    """Route für eine Strecke, die der Nutzer nach der berechneten Tour mit der Bahn zurückfährt (Abenteuer 326)?"""
+    start, end = waypoints[0], waypoints[-1]
+    reverse = any(
+        haversine_km(start.lat, start.lon, entry["waypoints"][-1].lat, entry["waypoints"][-1].lon) <= TRAIN_END_KM
+        and haversine_km(end.lat, end.lon, entry["waypoints"][0].lat, entry["waypoints"][0].lon) <= TRAIN_END_KM
+        for entry in ctx.deps.computed_routes
+    )
+    return reverse and any(
+        query["result"].get("connections")
+        and haversine_km(start.lat, start.lon, *key[0:2]) <= TRAIN_END_KM
+        and haversine_km(end.lat, end.lon, *key[2:4]) <= TRAIN_END_KM
+        for key, query in ctx.deps.train_queries.items()
+    )
 
 
 def wants_whole_route(ctx: RunContext[AgentDeps]) -> bool:
@@ -771,6 +825,19 @@ async def plan_route(
             "jetzt mit der am besten passenden berechneten Route aus (deren route_id und segments) und nenne "
             "Abweichungen vom Wunsch in den Notizen. Passt keine, frage den Nutzer mit `ask_user`."
         )
+    added_names: list[str] = []
+    if route_name and transport in ROUTE_TYPES:
+        added_names = missing_route_names(route_name, user_texts(getattr(ctx, "messages", None)))
+        route_name = ", ".join([*added_names, route_name])
+    if not around:
+        if known := computed_route(ctx, waypoints, transport, route_name, avoid_main_roads):
+            return known
+        if rides_home_by_train(ctx, waypoints):
+            return tool_error(
+                "Diese Strecke fährt der Nutzer mit der Bahn zurück, dafür braucht es keine Route. Die Verbindung ist "
+                "schon gesucht; nimm sie in `return_journey` auf und plane mit der berechneten Route der Tour weiter."
+            )
+    requested = waypoints
     chain = ROUTING_CHAIN.get(transport)
     if chain is None:
         return _estimate(waypoints, transport, f"Für '{transport.value}' gibt es kein Straßen-/Wegerouting.")
@@ -866,6 +933,8 @@ async def plan_route(
                 )
                 continue
             if isinstance(loaded, str):
+                if name in added_names:  # vom Modell nicht angefragt, also auch kein Fehler
+                    continue
                 return tool_error(loaded)
             graphs.append(loaded)
         graph = merge_graphs(graphs) if graphs else None
@@ -1049,6 +1118,13 @@ async def plan_route(
             notes.append(note)
     if notes:
         result["note"] = " ".join(notes)
+    # Nicht wiederverwenden: Umrundungen (Wegpunkte geändert) und Routen, die den gewünschten Fernweg verfehlen
+    missed = bool(route_name) and (named_route is None or bool(named_route["off_route_legs"]))
+    if not around_info and not circumnavigation and not missed and len(route.segments) == len(requested) - 1:
+        ctx.deps.computed_routes.append({
+            "waypoints": requested, "transport": transport, "avoid_main_roads": avoid_main_roads,
+            "names": {normalize(name) for name in split_route_names(route_name or "")}, "result": result,
+        })  # fmt: skip
     return result
 
 

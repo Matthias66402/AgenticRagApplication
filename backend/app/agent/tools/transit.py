@@ -11,7 +11,7 @@ from pydantic_ai import ModelMessage, RunContext, ToolReturnPart
 
 from app.agent.deps import AgentDeps
 from app.agent.tools.common import haversine_km, http_error_message, response_json, tool_error
-from app.agent.tools.stages import user_texts
+from app.agent.tools.stages import tour_days, user_texts
 
 MAX_WALK_SECONDS = 30 * 60  # Fußweg zur ersten bzw. von der letzten Haltestelle
 MIN_WALK_MINUTES = 3  # kürzere Fußwege innerhalb einer Station (Bahnsteigwechsel) nicht ausgeben
@@ -237,7 +237,7 @@ async def find_train_connections(
         to_name: Kurzer Name des Zielorts, z. B. "Garmisch-Partenkirchen".
         to_lat: Breitengrad des Zielorts.
         to_lon: Längengrad des Zielorts.
-        date: Reisedatum (ISO).
+        date: Reisedatum (ISO). Rückreise: der letzte Tourtag, bei einer Übernachtung also der Tag nach dem Start.
         time: Früheste Abfahrt bzw. bei arrive_by späteste Ankunft (Ortszeit, HH:MM).
         arrive_by: True = Ankunft spätestens zu `time`, False = Abfahrt frühestens zu `time`.
         timezone: IANA-Zeitzone für `time`, Standard Europe/Berlin.
@@ -266,6 +266,17 @@ async def find_train_connections(
             "erneut abfragen und nicht erwähnen. Fehlt für die Tour nichts mehr, gib sie jetzt über `final_plan` aus."
         )
     if returns_on_first_day(ctx, (from_lat, from_lon), (to_lat, to_lon), date):
+        if (days := tour_days(ctx.messages)) and days > 1:
+            # Abenteuer 325: Das Zurückweisen kostete eine Modellanfrage und erschien als abgebrochene Suche im Chat
+            last_day = date + dt.timedelta(days=days - 1)
+            found = await find_train_connections(
+                ctx, from_name, from_lat, from_lon, to_name, to_lat, to_lon, last_day, time, arrive_by, timezone
+            )
+            return {
+                "searched_date": last_day.isoformat(),
+                "date_note": f"Gesucht für den letzten Tourtag {last_day} statt für den Starttag {date}, weil der "
+                "Nutzer unterwegs übernachtet. Nicht erneut abfragen.",
+            } | found
         ctx.deps.return_date_hinted = True
         return tool_error(
             f"{date} ist der Starttag, der Nutzer übernachtet aber unterwegs: Die Rückreise ist am letzten Tourtag, bei "
@@ -389,14 +400,15 @@ def history_timetable_links(
                 try:
                     query = {
                         "from_name": args["from_name"], "to_name": args["to_name"],
-                        "date": dt.date.fromisoformat(args["date"]),
+                        # Rückreise am Starttag: Das Tool hat für den letzten Tourtag gesucht
+                        "date": dt.date.fromisoformat(result.get("searched_date") or args["date"]),
                         "time": dt.time.fromisoformat(args.get("time", "08:00")),
                         "arrive_by": args.get("arrive_by", False), "result": result,
                     }  # fmt: skip
                 except (KeyError, TypeError, ValueError):
                     continue
                 if first_day <= query["date"] <= last_day and (found := timetable_links([query])):
-                    key = (query["from_name"], query["to_name"], args["date"])
+                    key = (query["from_name"], query["to_name"], query["date"].isoformat())
                     links.pop(key, None)  # neueste Abfrage ans Ende
                     links[key] = found[0]
     return list(links.values())

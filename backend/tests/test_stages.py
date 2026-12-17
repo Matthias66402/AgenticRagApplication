@@ -4,7 +4,9 @@ import datetime as dt
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
+import respx
 from pydantic_ai import (
     ModelMessage,
     ModelRequest,
@@ -26,11 +28,12 @@ from app.agent.planner import (
     check_tour_complete,
     rest_on_return_day,
 )  # fmt: skip
-from app.agent.tools.named_route import split_route_names
-from app.agent.tools.stages import DailyDistance, parse_daily_distance, parse_days, suggested_stops
+from app.agent.tools.named_route import missing_route_names, split_route_names
+from app.agent.tools.stages import DailyDistance, parse_daily_distance, parse_days, suggested_stops, tour_days
 from app.agent.tools.transit import find_train_connections, returns_on_first_day, wants_rail_only
 from app.config import get_settings
 from tests.test_agent import make_plan
+from tests.test_tools import TRANSIT_OK
 
 NECKAR = "Neckarradweg von der Quelle bis zur Mündung. Täglich 65 - 75km. Übernachten auf Campingplätzen."
 
@@ -299,6 +302,26 @@ def test_split_route_names(text: str, names: list[str]) -> None:
     assert split_route_names(text) == names
 
 
+@pytest.mark.parametrize(
+    ("given", "texts", "missing"),
+    [
+        ("Weserradweg", ["gerne entlang des Hunte- und Weserradwegs, mit"], ["Hunteradweg"]),
+        ("Hunte-Radweg", ["auf Hunte- und Weser-Radweg"], ["Weser-Radweg"]),
+        ("Weserradweg", ["auf dem Hunteradweg und Weserradweg"], ["Hunteradweg"]),
+        ("Elberadweg", ["auf Hunte-, Weser- und Elberadweg"], ["Hunteradweg", "Weserradweg"]),
+        ("Hunte-Radweg, Weserradweg", ["entlang des Hunte- und Weserradwegs"], []),
+        ("Weserradweg", ["Hunte- und Weserradweg", "jetzt doch nur auf dem Weserradweg"], []),
+        ("Weserradweg", ["Hunte- und Weserradweg", "bitte ein anderes Hotel"], ["Hunteradweg"]),
+        ("Weserradweg", ["hin auf dem Hunteradweg und zurück auf dem Weserradweg"], []),
+        ("Weserradweg", ["Hunte- oder Weserradweg"], []),
+        ("Elberadweg", ["entlang des Hunte- und Weserradwegs"], []),
+        ("Weserradweg", [], []),
+    ],
+)
+def test_missing_route_names(given: str, texts: list[str], missing: list[str]) -> None:
+    assert missing_route_names(given, texts) == missing
+
+
 async def test_no_train_search_within_town() -> None:
     """Abenteuer 302, 305 und 306: Züge von Oldenburg zur Wohnadresse in Oldenburg."""
     deps = SimpleNamespace(settings=get_settings(), train_queries={}, today=dt.date(2026, 12, 17))
@@ -329,3 +352,33 @@ async def test_return_train_not_on_first_day_with_overnight() -> None:
     assert not returns_on_first_day(day_trip, leer, home, start)  # type: ignore[arg-type]
     deps.return_date_hinted = True
     assert not returns_on_first_day(ctx, leer, home, start)
+
+
+@respx.mock
+async def test_return_train_is_searched_on_last_day() -> None:
+    """Abenteuer 325: Steht die Dauer fest, sucht das Tool gleich am letzten Tourtag statt den Aufruf abzulehnen."""
+    start = dt.date(2026, 12, 18)
+    api = respx.get("https://transit.test/plan").respond(json=TRANSIT_OK)
+    async with httpx.AsyncClient() as http:
+        deps: Any = SimpleNamespace(
+            settings=SimpleNamespace(transit_api_url="https://transit.test/plan", nominatim_user_agent="test"),
+            http=http, train_queries={}, today=dt.date(2026, 12, 17), tour_start=start, return_date_hinted=False,
+        )  # fmt: skip
+        geocoded = ToolReturnPart("geocode", [{"name": "Oldenburg", "lat": 53.148, "lon": 8.213}], tool_call_id="g")
+        ctx: Any = SimpleNamespace(
+            deps=deps, messages=[*prompt("Nach Leer mit einer Übernachtung"), ModelRequest(parts=[geocoded])]
+        )
+        args = ("Leer", LEER["lat"], LEER["lon"], "Oldenburg", OLDENBURG["lat"], OLDENBURG["lon"])
+        result = await find_train_connections(ctx, *args, start)
+        assert "error" not in result and result["connections"]
+        assert result["searched_date"] == "2026-12-19" and "2026-12-19" in result["date_note"]
+        assert api.calls.last.request.url.params["time"].startswith("2026-12-19")
+        await find_train_connections(ctx, *args, dt.date(2026, 12, 19))  # richtiger Tag: aus dem Lauf beantwortet
+    assert api.call_count == 1
+    assert [query["date"] for query in deps.train_queries.values()] == [dt.date(2026, 12, 19)]
+
+
+def test_tour_days() -> None:
+    assert tour_days(prompt("mit einer Übernachtung in Bremerhaven")) == 2
+    assert tour_days(prompt("mit zwei Übernachtungen")) == 3
+    assert tour_days(prompt("dort übernachten")) is None

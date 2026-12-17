@@ -177,6 +177,33 @@ def split_route_names(text: str) -> list[str]:
     return [name for name in dict.fromkeys(names) if name]
 
 
+# "entlang des Hunte- und Weserradwegs", "Hunte-, Weser- und Elberadweg", "Hunteradweg und Weserradweg"
+JOINED_WAYS = re.compile(
+    r"(?:[\w-]+-\s*,\s*)*[\w-]+(?:-|radweg|wanderweg|fernweg)\s+(?:und|&)\s+"
+    r"[\w-]*(?:radfernweg|fernradweg|radwanderweg|radweg|radroute|wanderweg|höhenweg|fernweg)",
+    re.IGNORECASE,
+)
+
+
+def missing_route_names(route_name: str, texts: list[str]) -> list[str]:
+    """Fernwege, die der Nutzer zusammen mit denen aus `route_name` genannt hat, die dort aber fehlen.
+
+    Bei "entlang des Hunte- und Weserradwegs" gab gpt-4.1-mini in 2 von 3 Läufen nur "Weserradweg" an. Es zählt die
+    letzte Nachricht, die einen der Wege nennt ("jetzt doch nur auf dem Weserradweg").
+    """
+    named = split_route_names(route_name)
+    given = {normalize(name) for name in named}
+    for text in reversed(texts):
+        if not any(normalize(WAY_WORD.sub("", name)) in normalize(text) for name in named):
+            continue
+        for match in JOINED_WAYS.finditer(text):
+            names = split_route_names(match[0])
+            if given < {normalize(name) for name in names}:
+                return [name for name in names if normalize(name) not in given]
+        return []
+    return []
+
+
 def short_name(tags: dict[str, str]) -> str:
     """Name ohne Abschnittsangabe: "D2 Ostseeküsten-Radweg - Abschnitt SH-Ost" → "D2 Ostseeküsten-Radweg"."""
     name = tags.get("name") or tags.get("ref") or ""

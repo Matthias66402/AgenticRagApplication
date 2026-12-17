@@ -52,6 +52,7 @@ from app.agent.plan_schema import AdventurePlan, ClarificationQuestion, TextAnsw
 from app.agent.planner import planner_agent
 from app.agent.research import research_agent
 from app.agent.tools.common import haversine_km
+from app.agent.tools.named_route import normalize
 from app.agent.tools.routing import doubled_km, is_loop
 from app.config import get_settings
 from app.db import SessionLocal, engine
@@ -205,6 +206,14 @@ def check_output(case: dict[str, Any], output: Any, messages: list[ModelMessage]
                 if isinstance(result, dict) and result.get("named_route", {}).get("off_route_legs") == []
             }
             checks["named_route"] = any(route_id in along for route_id in output.route_ids)
+        if wanted := case.get("named_routes"):  # alle diese Fernwege, auch verteilt auf mehrere Routen des Plans
+            followed = {
+                normalize(name)
+                for result in tool_returns(messages, "plan_route")
+                if isinstance(result, dict) and result.get("route_id") in output.route_ids
+                for name in result.get("named_route", {}).get("routes", [])
+            }
+            checks["named_routes"] = {normalize(name) for name in wanted} <= followed
         if limits := case.get("distance_km"):  # [min, max] der berechneten Route
             checks["distance_km"] = limits[0] <= route_km(output.route_ids, messages, deps) <= limits[1]
         if (max_share := case.get("max_doubled_share")) is not None:

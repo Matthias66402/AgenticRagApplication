@@ -75,6 +75,7 @@
       "expected_output": "final_plan",
       "transport": "cycling",
       "duration_days": 2,
+      "named_routes": ["Hunteradweg", "Weserradweg"],
       "distance_km": [120, 145]
     },
     {
