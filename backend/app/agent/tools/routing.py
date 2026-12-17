@@ -29,6 +29,7 @@ from app.agent.tools.named_route import (
     merge_graphs,
     off_route_message,
     route_ends,
+    split_route_names,
 )
 from app.agent.tools.stages import daily_distance, fixed_days, suggested_stops
 
@@ -855,7 +856,7 @@ async def plan_route(
     elif route_name:
         points = [(w.lat, w.lon) for w in waypoints]
         graphs: list[RouteGraph] = []
-        for name in dict.fromkeys(part.strip() for part in route_name.split(",") if part.strip()):
+        for name in split_route_names(route_name):
             try:
                 loaded = await load_route_graph(ctx, name, transport, points)
             except httpx.HTTPError as exc:

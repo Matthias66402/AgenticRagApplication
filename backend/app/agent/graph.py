@@ -264,6 +264,7 @@ async def planner(state: PlannerState, runtime: Runtime[AgentDeps]) -> PlannerSt
     prompt, history = planner_history(state)
     # Startdatum aus dem Intake: über die Anweisungen dieses Laufs, nicht als Teil der Nutzernachricht
     runtime.context.intake_note = (state.get("prefetch") or Prefetch()).planner_note()
+    runtime.context.tour_start = (state.get("prefetch") or Prefetch()).start_date
     try:
         async with planner_agent.run_stream_events(
             prompt, deps=runtime.context, message_history=history, usage_limits=USAGE_LIMITS

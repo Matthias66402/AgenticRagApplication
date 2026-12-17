@@ -150,6 +150,33 @@ def normalize(text: str) -> str:
     return "".join(c for c in text if c.isalnum() and not unicodedata.combining(c))
 
 
+# Grundwort eines Wegnamens, bei "Hunte- und Weserradweg" für beide gemeint
+WAY_WORD = re.compile(
+    r"-?(radfernweg|fernradweg|radwanderweg|radweg|radroute|wanderweg|höhenweg|fernweg)e?$", re.IGNORECASE
+)
+
+
+def split_route_names(text: str) -> list[str]:
+    """Einzelne Fernwege aus `route_name`: durch Komma getrennt oder "Hunte- und Weserradweg".
+
+    Abenteuer 305: Der zusammengezogene Name wurde als ein Fernweg gesucht und nicht gefunden, die Tour lief dann
+    abseits beider Wege. Ein "und" in echten Namen ("Radtour durch Geest und Moor") trennt nicht.
+    """
+    parts: list[str] = []
+    for part in (p.strip() for p in text.split(",")):
+        pieces = [p.strip() for p in re.split(r"\s+(?:und|&)\s+", part)]
+        parts += pieces if all(p.endswith("-") or WAY_WORD.search(p) for p in pieces) else [part]
+    names: list[str] = []
+    way_word = ""
+    for part in reversed(parts):  # das Grundwort steht erst beim letzten Namen
+        if match := WAY_WORD.search(part):
+            way_word = match[1].lower()
+        elif part.endswith("-"):
+            part = part.rstrip("-") + way_word
+        names.insert(0, part)
+    return [name for name in dict.fromkeys(names) if name]
+
+
 def short_name(tags: dict[str, str]) -> str:
     """Name ohne Abschnittsangabe: "D2 Ostseeküsten-Radweg - Abschnitt SH-Ost" → "D2 Ostseeküsten-Radweg"."""
     name = tags.get("name") or tags.get("ref") or ""

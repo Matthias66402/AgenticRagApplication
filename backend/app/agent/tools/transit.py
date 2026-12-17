@@ -7,10 +7,10 @@ from urllib.parse import quote, urlencode
 from zoneinfo import ZoneInfo
 
 import httpx
-from pydantic_ai import ModelMessage, RunContext
+from pydantic_ai import ModelMessage, RunContext, ToolReturnPart
 
 from app.agent.deps import AgentDeps
-from app.agent.tools.common import http_error_message, response_json, tool_error
+from app.agent.tools.common import haversine_km, http_error_message, response_json, tool_error
 from app.agent.tools.stages import user_texts
 
 MAX_WALK_SECONDS = 30 * 60  # Fußweg zur ersten bzw. von der letzten Haltestelle
@@ -33,6 +33,11 @@ MODE_LABELS = {
     "AERIAL_LIFT": "Seilbahn", "AREAL_LIFT": "Seilbahn", "CABLE_CAR": "Seilbahn",
 }  # fmt: skip
 
+# Kürzere Strecken (z. B. Bahnhof bzw. Ortsmitte zur Wohnadresse) sind keine Bahnfahrt (km Luftlinie)
+MIN_TRAIN_KM = 2.0
+OVERNIGHT = re.compile(r"übernacht", re.IGNORECASE)
+# So nah am Startort gilt ein Bahnziel als Rückkehr dorthin (km Luftlinie)
+HOME_KM = 10.0
 # "ohne Busverbindung", "keine Busse", "nur mit der Bahn", "nur Bahnverbindungen"
 RAIL_ONLY = re.compile(
     r"\b(ohne|kein\w*)\s+(\w+\s+)?bus(se|sen|verbindung\w*|fahrt\w*)?\b"
@@ -54,6 +59,32 @@ def wants_rail_only(messages: Sequence[ModelMessage] | None) -> bool:
     if any(RAIL_ONLY.search(text) for text in texts):
         return True
     return any(BY_BIKE.search(text) for text in texts) and not any(BUS_WANTED.search(text) for text in texts)
+
+
+def returns_on_first_day(
+    ctx: RunContext[AgentDeps], start: tuple[float, float], end: tuple[float, float], date: dt.date
+) -> bool:
+    """Bahnfahrt zurück zum Startort schon am Starttag, obwohl der Nutzer unterwegs übernachtet?
+
+    Abenteuer 305: "morgen … mit einer Übernachtung in Bremerhaven" und Rückfahrt mit der Bahn; gpt-4.1-mini fragte in
+    jedem Lauf zuerst den Starttag ab. Ein Hinweis in den Anweisungen half nicht. Der erste geocodierte Ort ist der
+    Start (Reihenfolge der Reise, app.agent.intake).
+    """
+    if date != ctx.deps.tour_start or ctx.deps.return_date_hinted:
+        return False
+    if not any(OVERNIGHT.search(text) for text in user_texts(ctx.messages)):
+        return False
+    home = next(
+        (
+            (part.content[0]["lat"], part.content[0]["lon"])
+            for message in ctx.messages
+            for part in message.parts
+            if isinstance(part, ToolReturnPart) and part.tool_name == "geocode"
+            and isinstance(part.content, list) and part.content
+        ),
+        None,
+    )  # fmt: skip
+    return home is not None and haversine_km(*end, *home) <= HOME_KM < haversine_km(*start, *home)
 
 
 def timetable_change(year: int) -> dt.date:
@@ -228,6 +259,18 @@ async def find_train_connections(
         return tool_error("Fahrplanauskunft ist nicht konfiguriert. An- und Abreise ohne konkrete Verbindungen planen.")
     if date < ctx.deps.today:
         return tool_error(f"{date} liegt in der Vergangenheit (heute ist {ctx.deps.today}).")
+    if (distance := haversine_km(from_lat, from_lon, to_lat, to_lon)) < MIN_TRAIN_KM:
+        # Abenteuer 302, 305 und 306: Züge von Oldenburg zur Wohnadresse in Oldenburg gesucht
+        return tool_error(
+            f"{from_name} und {to_name} liegen nur {distance:.1f} km auseinander, dafür braucht es keine Bahn. Nicht "
+            "erneut abfragen und nicht erwähnen. Fehlt für die Tour nichts mehr, gib sie jetzt über `final_plan` aus."
+        )
+    if returns_on_first_day(ctx, (from_lat, from_lon), (to_lat, to_lon), date):
+        ctx.deps.return_date_hinted = True
+        return tool_error(
+            f"{date} ist der Starttag, der Nutzer übernachtet aber unterwegs: Die Rückreise ist am letzten Tourtag, bei "
+            f"einer Übernachtung am {date + dt.timedelta(days=1)}. Rufe das Tool mit dem richtigen Datum erneut auf."
+        )
     try:
         moment = dt.datetime.combine(date, time, tzinfo=ZoneInfo(timezone))
     except Exception:

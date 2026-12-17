@@ -62,6 +62,22 @@
       "journeys": true
     },
     {
+      "id": "rad-rueckreise-bahn-folgetag",
+      "message": "Ich möchte morgen ab 9:00 Uhr mit dem Rad von Oldenburg nach Leer fahren und dort in einem Hotel übernachten. Am Folgetag möchte ich ab 16:00 Uhr mit der Bahn zurück fahren.",
+      "expected_output": "final_plan",
+      "transport": "cycling",
+      "duration_days": 2,
+      "distance_km": [50, 75]
+    },
+    {
+      "id": "rad-zwei-radwege-mit-bahn",
+      "message": "Ich möchte morgen ab 8:30 von Oldenburg nach Cuxhaven mit dem Rad fahren gerne entlang des Hunte- und Weserradwegs, mit einer Übernachtung in Bremerhaven. Von Cuxhaven möchte ich ab 16:00 Uhr mit der Bahn (nur Bahnverbindungen) zurück nach Oldenburg fahren.",
+      "expected_output": "final_plan",
+      "transport": "cycling",
+      "duration_days": 2,
+      "distance_km": [120, 145]
+    },
+    {
       "id": "rad-rundtour-anderer-rueckweg",
       "message": "Ich möchte kommenden Samstag ab 10:00 Uhr mit dem Rad eine Rundtour ab Oldenburg unternehmen. Sie soll über Bad Zwischenahn gehen, einen anderen Rückweg nehmen und ca. 60 km betragen. Ich möchte Hauptstraßen weitgehend meiden.",
       "expected_output": "final_plan",

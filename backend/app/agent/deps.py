@@ -40,5 +40,8 @@ class AgentDeps:
     # Hinweis aus dem Intake für die Anweisungen des Planers in diesem Lauf (z. B. aufgelöstes Startdatum); nicht in
     # der Nutzernachricht, weil er nur für die aktuelle Nachricht gilt und spätere Läufe ihn sonst als Nutzertext läsen
     intake_note: str | None = None
+    # Startdatum aus dem Intake; `return_date_hinted`: Hinweis zum falschen Rückreisetag kam schon (find_train_connections)
+    tour_start: date | None = None
+    return_date_hinted: bool = False
     # Prüfungen der Planer-Ausgabe, die in diesem Lauf einen Retry auslösten (Name je Retry, für das Monitoring)
     validator_retries: list[str] = field(default_factory=list)

@@ -1,15 +1,35 @@
 """Tagesdistanz und Dauer aus Nutzernachrichten, daraus berechnete Etappenenden und die Prüfungen des Plans dazu."""
 
+import datetime as dt
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from pydantic_ai import ModelMessage, ModelRequest, ModelRetry, ToolReturnPart, UserPromptPart
+from pydantic_ai import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    ModelRetry,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)  # fmt: skip
 
-from app.agent.plan_schema import AdventurePlan
-from app.agent.planner import check_daily_distance, check_journeys_searched, check_tour_complete
+from app.agent.plan_schema import AdventurePlan, TextAnswer
+from app.agent.planner import (
+    check_daily_distance,
+    check_journeys_searched,
+    check_return_by_train,
+    check_return_date,
+    check_stage_distances,
+    check_tour_as_text,
+    check_tour_complete,
+    rest_on_return_day,
+)  # fmt: skip
+from app.agent.tools.named_route import split_route_names
 from app.agent.tools.stages import DailyDistance, parse_daily_distance, parse_days, suggested_stops
-from app.agent.tools.transit import wants_rail_only
+from app.agent.tools.transit import find_train_connections, returns_on_first_day, wants_rail_only
+from app.config import get_settings
 from tests.test_agent import make_plan
 
 NECKAR = "Neckarradweg von der Quelle bis zur Mündung. Täglich 65 - 75km. Übernachten auf Campingplätzen."
@@ -148,3 +168,164 @@ def test_plan_without_bus_when_only_rail_is_wanted() -> None:
     plan = AdventurePlan.model_validate(make_plan() | {"return_journey": journey})
     with pytest.raises(ModelRetry, match="Bus 440"):
         check_journeys_searched(SimpleNamespace(messages=prompt("Radtour, mit der Bahn zurück")), plan)
+
+
+OLDENBURG = {"name": "Oldenburg", "lat": 53.148, "lon": 8.213}
+LEER = {"name": "Leer", "lat": 53.233, "lon": 7.457}
+
+
+def leer_context() -> Any:
+    """Bahnabfrage Leer → Oldenburg sowie Routen hin, zurück und als Rundtour."""
+    connection = {"departure": "2026-12-19T16:30", "arrival": "2026-12-19T17:39"}
+    args = {
+        f"{side}_{key}": place[key]
+        for side, place in (("from", LEER), ("to", OLDENBURG))
+        for key in ("name", "lat", "lon")
+    }
+    there, back = [[53.148, 8.213], [53.233, 7.457]], [[53.233, 7.457], [53.148, 8.213]]
+    return SimpleNamespace(
+        messages=[
+            *prompt("Mit dem Rad nach Leer, dort übernachten und am Folgetag mit der Bahn zurück"),
+            ModelResponse(parts=[ToolCallPart("find_train_connections", args, tool_call_id="t")]),
+            ModelRequest(
+                parts=[ToolReturnPart("find_train_connections", {"connections": [connection]}, tool_call_id="t")]
+            ),
+        ],
+        deps=SimpleNamespace(routes={"r-hin": there, "r-zurueck": back, "r-rund": there + back}),
+    )
+
+
+def leer_tour(last_end: dict[str, Any], last_km: float, *route_ids: str, journey: bool = True) -> AdventurePlan:
+    plan = make_plan(days=2, accommodation="hotel") | {
+        "transport": "cycling", "start": OLDENBURG, "destination": LEER, "route_ids": list(route_ids),
+    }  # fmt: skip
+    plan["stages"][0] |= {"start": OLDENBURG, "end": LEER, "distance_km": 60.1}
+    plan["stages"][1] |= {"start": LEER, "end": last_end, "distance_km": last_km}
+    if journey:
+        times = {"departure": "2026-12-19T16:30", "arrival": "2026-12-19T17:39"}
+        leg = times | {"line": "IC56", "from_stop": "Leer(Ostfriesl)", "to_stop": "Oldenburg(Oldb) Hbf"}
+        plan["return_journey"] = times | {"duration_minutes": 69, "transfers": 0, "legs": [leg]}
+    return AdventurePlan.model_validate(plan)
+
+
+@pytest.mark.parametrize("walk_km", [0, 0.6])
+def test_train_return_day_is_not_a_stage(walk_km: float) -> None:
+    """Abenteuer 300 und 301: Rückreisetag als Etappe "Leer → Oldenburg, 0 km" führte zum Abbruch."""
+    ctx = leer_context()
+    plan = leer_tour(OLDENBURG, walk_km, "r-hin")
+    with pytest.raises(ModelRetry):
+        check_stage_distances(plan)
+    fixed = rest_on_return_day(ctx, plan)
+    assert (fixed.stages[1].start.name, fixed.stages[1].end.name, fixed.stages[1].distance_km) == ("Leer", "Leer", 0)
+    check_return_by_train(ctx, fixed)
+    check_stage_distances(fixed)
+    check_tour_complete(ctx, fixed)
+    # Wohnort als Ziel eingetragen: Die Tour endet trotzdem in Leer
+    home = plan.model_copy(update={"destination": plan.start})
+    assert rest_on_return_day(ctx, home).destination.name == "Leer"
+
+
+def test_missing_stage_distance_is_still_rejected() -> None:
+    """Ohne passende Bahnrückreise bleibt eine Etappe mit 0 km ein Fehler."""
+    ctx = leer_context()
+    without_train = leer_tour(OLDENBURG, 0, "r-hin", journey=False)
+    elsewhere = leer_tour({"name": "Emden", "lat": 53.367, "lon": 7.206}, 0, "r-hin")
+    for plan in (without_train, elsewhere):
+        assert rest_on_return_day(ctx, plan) == plan
+        with pytest.raises(ModelRetry):
+            check_stage_distances(plan)
+
+
+def test_no_ride_home_with_train_return() -> None:
+    """Abenteuer 299 bis 301: Rückweg mit dem Rad geplant, obwohl die Rückreise mit der Bahn erfolgt."""
+    ctx = leer_context()
+    for plan in (
+        leer_tour(OLDENBURG, 60.1, "r-hin", "r-zurueck"),
+        leer_tour(LEER, 0, "r-rund"),
+        leer_tour(LEER, 0, "r-zurueck"),
+    ):
+        with pytest.raises(ModelRetry, match="Die Tour endet in Leer"):
+            check_return_by_train(ctx, plan)
+    check_return_by_train(ctx, leer_tour(LEER, 0, "r-hin"))
+    check_return_by_train(ctx, leer_tour(OLDENBURG, 60.1, "r-hin", "r-zurueck", journey=False))
+
+
+def test_return_journey_not_before_last_day() -> None:
+    """Abenteuer 305: Rückfahrt für den ersten statt den letzten Tourtag abgefragt."""
+    plan = leer_tour(LEER, 0, "r-hin")
+    first, last = plan.stages
+    day = (
+        first.model_copy(update={"date": dt.date(2026, 12, 18)}),
+        last.model_copy(update={"date": dt.date(2026, 12, 19)}),
+    )
+    check_return_date(plan.model_copy(update={"stages": list(day)}))
+    late = [day[0], day[1].model_copy(update={"date": dt.date(2026, 12, 20)})]
+    with pytest.raises(ModelRetry, match="vor dem letzten Tourtag"):
+        check_return_date(plan.model_copy(update={"stages": late}))
+
+
+def test_planned_tour_is_not_answered_as_text() -> None:
+    """Abenteuer 305: alles recherchiert, dann nur "Hier ist dein Abenteuerplan" als Text."""
+    ctx = context(110, "Von Zuhause nach Cuxhaven mit Übernachtung in Bremerhaven")
+    claim = TextAnswer(message="Hier ist dein Abenteuerplan mit der Radtour über Bremerhaven.")
+    neutral = TextAnswer(message="Die Strecke ist 110 km lang.")
+    with pytest.raises(ModelRetry, match="final_plan"):
+        check_tour_as_text(ctx, claim)
+    check_tour_as_text(ctx, neutral)  # nur eine Frage zur Strecke
+    calls = [ToolCallPart(name, {}) for name in ("find_accommodation", "get_weather")]
+    ctx.messages.append(ModelResponse(parts=calls))
+    with pytest.raises(ModelRetry) as hint:
+        check_tour_as_text(ctx, neutral)
+    part = ToolReturnPart("answer_user", str(hint.value), tool_call_id="a", outcome="retried")
+    ctx.messages.append(ModelRequest(parts=[part]))
+    check_tour_as_text(ctx, neutral)  # einmal je Lauf
+    with pytest.raises(ModelRetry):
+        check_tour_as_text(ctx, claim)
+    check_tour_as_text(SimpleNamespace(messages=prompt("Hallo")), claim)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("text", "names"),
+    [
+        ("Hunte- und Weserradweg", ["Hunteradweg", "Weserradweg"]),
+        ("Hunte-, Weser- und Elbe-Radweg", ["Hunteradweg", "Weserradweg", "Elbe-Radweg"]),
+        ("Hunte-Radweg und Weser-Radweg", ["Hunte-Radweg", "Weser-Radweg"]),
+        ("Hunteradweg, Weserradweg", ["Hunteradweg", "Weserradweg"]),
+        ("Radtour durch Geest und Moor", ["Radtour durch Geest und Moor"]),
+        ("D1", ["D1"]),
+    ],
+)
+def test_split_route_names(text: str, names: list[str]) -> None:
+    assert split_route_names(text) == names
+
+
+async def test_no_train_search_within_town() -> None:
+    """Abenteuer 302, 305 und 306: Züge von Oldenburg zur Wohnadresse in Oldenburg."""
+    deps = SimpleNamespace(settings=get_settings(), train_queries={}, today=dt.date(2026, 12, 17))
+    ctx: Any = SimpleNamespace(deps=deps, messages=[])
+    result = await find_train_connections(
+        ctx, "Oldenburg", 53.138975, 8.214602, "Zuhause", 53.148252, 8.213307, dt.date(2026, 12, 18)
+    )
+    assert "keine Bahn" in result["error"] and not deps.train_queries
+
+
+async def test_return_train_not_on_first_day_with_overnight() -> None:
+    """Abenteuer 305: Rückfahrt trotz Übernachtung für den Starttag abgefragt; der Hinweis kommt einmal."""
+    start = dt.date(2026, 12, 18)
+    deps: Any = SimpleNamespace(
+        settings=SimpleNamespace(transit_api_url=""), train_queries={}, today=dt.date(2026, 12, 17),
+        tour_start=start, return_date_hinted=False,
+    )  # fmt: skip
+    geocoded = ToolReturnPart("geocode", [{"name": "Oldenburg", "lat": 53.148, "lon": 8.213}], tool_call_id="g")
+    ctx: Any = SimpleNamespace(
+        deps=deps,
+        messages=[*prompt("Nach Leer, dort übernachten, zurück mit der Bahn"), ModelRequest(parts=[geocoded])],
+    )
+    leer, home = (LEER["lat"], LEER["lon"]), (OLDENBURG["lat"], OLDENBURG["lon"])
+    assert returns_on_first_day(ctx, leer, home, start)
+    assert not returns_on_first_day(ctx, home, leer, start)  # Anreise
+    assert not returns_on_first_day(ctx, leer, home, start + dt.timedelta(days=1))
+    day_trip = SimpleNamespace(deps=deps, messages=[*prompt("Nach Leer und zurück"), ctx.messages[1]])
+    assert not returns_on_first_day(day_trip, leer, home, start)  # type: ignore[arg-type]
+    deps.return_date_hinted = True
+    assert not returns_on_first_day(ctx, leer, home, start)

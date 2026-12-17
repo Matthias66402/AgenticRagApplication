@@ -31,6 +31,8 @@ from app.agent.plan_schema import (
     ClarificationQuestion,
     EgressRoute,
     Journey,
+    Place,
+    Stage,
     TextAnswer,
     TrainTripPlan,
     TransportMode,
@@ -177,6 +179,16 @@ SUMMARY_ONLY = re.compile(
     re.IGNORECASE,
 )
 SUMMARY_ONLY_MAX_CHARS = 350
+# Textantwort gibt sich als Plan aus: "Hier ist dein Abenteuerplan mit der Radtour über Bremerhaven" (Abenteuer 305)
+PLAN_CLAIMED = re.compile(
+    r"\bhier (ist|kommt|findest du|hast du)\b[^.!?]{0,30}\b\w*(plan|planung|tourenvorschlag)\b", re.IGNORECASE
+)
+# Anfang des Hinweises von check_tour_as_text, daran erkennbar, ob er in diesem Lauf schon kam
+TOUR_AS_TEXT_HINT = "Der Nutzer sieht nur diesen Text, keinen Plan"
+
+# Zurückweisungen der Ausgabe je Lauf. Mehrere berechtigte, verschiedene Hinweise (Wetter fehlt, Rückreise am falschen
+# Tag, Fernweg verlassen) brauchten schon drei; beim vierten brach der Lauf ganz ohne Plan ab (Abenteuer 300 und 301)
+MAX_OUTPUT_RETRIES = 5
 
 INSTRUCTIONS = """\
 Du bist ein erfahrener Outdoor-Tourenplaner für Deutschland, Österreich, die Schweiz und das übrige Europa.
@@ -316,9 +328,12 @@ selben Schritt gemeinsam auf statt nacheinander, z. B. `geocode` für alle Orte 
    Anreise vom Wohn- bzw. Abfahrtsort zum Tourstart am ersten Tag (`arrive_by`, Ankunft mit genug Zeit für die
    erste Etappe), Rückreise vom Tourziel am letzten Tag (Abfahrt nach dem geschätzten Etappenende). Übernimm je eine
    passende Verbindung in `outbound_journey` bzw. `return_journey` und berücksichtige die Ankunftszeit bei der
-   ersten Etappe. `transport` bleibt die Fortbewegung auf der Tour (z. B. hiking), nicht public_transport. Fehlt
-   der Abfahrtsort, frage danach. Bei Rad- und MTB-Touren die Regeln zur Fahrradmitnahme
-   als `extra_topic` in Schritt 5 recherchieren und darauf hinweisen.
+   ersten Etappe. Die Bahnfahrt selbst ist keine Etappe und braucht kein `plan_route`. Fährt der Nutzer erst am Tag
+   nach der letzten Strecke zurück (z. B. "dort übernachten und am Folgetag mit der Bahn zurück"), ist das ein eigener
+   Tag mit `start` = `end` = Tourziel, 0 km und ohne Unterkunft; `destination` bleibt das Tourziel. `transport`
+   bleibt die Fortbewegung auf der Tour (z. B. hiking), nicht public_transport. Fehlt der Abfahrtsort, frage danach.
+   Bei Rad- und MTB-Touren die Regeln zur Fahrradmitnahme als `extra_topic` in Schritt 5 recherchieren und darauf
+   hinweisen.
 
 ## Fragen zu Deiner Arbeitsweise
 Fragt der Nutzer, wie Du vorgehst (z. B. wie Du Routen auswählst oder woher Wetter und Unterkünfte stammen),
@@ -1046,6 +1061,100 @@ def check_blocked_sections(ctx: RunContext[AgentDeps], output: AdventurePlan) ->
     return output.model_copy(update={"safety_notes": [note, *output.safety_notes]})
 
 
+def return_points(ctx: RunContext[AgentDeps], output: AdventurePlan) -> tuple[Place, Place] | None:
+    """Abfahrts- und Zielort der Rückreise aus den Argumenten der `find_train_connections`-Abfrage, die sie fand."""
+    if output.return_journey is None:
+        return None
+    wanted = (output.return_journey.departure, output.return_journey.arrival)
+    parts = [part for message in ctx.messages for part in message.parts]
+    found = {
+        part.tool_call_id
+        for part in parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == "find_train_connections"
+        and isinstance(part.content, dict)
+        and any((c["departure"], c["arrival"]) == wanted for c in part.content.get("connections", []))
+    }  # fmt: skip
+    for part in parts:
+        if isinstance(part, ToolCallPart) and part.tool_call_id in found:
+            args = part.args_as_dict()
+            return (
+                Place(name=args["from_name"], lat=args["from_lat"], lon=args["from_lon"]),
+                Place(name=args["to_name"], lat=args["to_lat"], lon=args["to_lon"]),
+            )
+    return None
+
+
+def places_km(a: Place, b: Place) -> float:
+    return haversine_km(a.lat, a.lon, b.lat, b.lon)
+
+
+def rest_on_return_day(ctx: RunContext[AgentDeps], output: AdventurePlan) -> AdventurePlan:
+    """Letzter Tag nur mit Bahnrückreise: Etappe bleibt am Tourziel, statt den Plan zurückzuweisen.
+
+    Abenteuer 300 und 301: "mit dem Rad nach Leer, dort übernachten, am Folgetag mit der Bahn zurück". gpt-4.1-mini
+    trug die Bahnfahrt als Etappe "Leer → Oldenburg, 0 km" ein. check_stage_distances verlangte dafür eine Route,
+    das Modell plante den Rückweg mit dem Rad, und der Lauf brach nach drei weiteren Zurückweisungen ab.
+    """
+    last = output.stages[-1]
+    if len(output.stages) < 2 or last.distance_km > STAGE_STRAIGHT_SLACK_KM or not stage_too_short(last):
+        return output
+    points = return_points(ctx, output)
+    if (
+        points is None
+        or places_km(last.start, points[0]) > DESTINATION_TOLERANCE_KM
+        or places_km(last.end, points[1]) > DESTINATION_TOLERANCE_KM
+    ):
+        return output
+    rest = last.model_copy(
+        update={"end": last.start, "distance_km": 0, "ascent_m": None, "descent_m": None, "duration_hours": None}
+    )
+    update: dict[str, Any] = {"stages": [*output.stages[:-1], rest]}
+    if places_km(output.destination, points[1]) <= DESTINATION_TOLERANCE_KM:
+        update["destination"] = last.start  # Wohnort als Ziel eingetragen, die Tour endet aber am Abfahrtsort
+    return output.model_copy(update=update)
+
+
+def check_return_by_train(ctx: RunContext[AgentDeps], output: AdventurePlan) -> None:
+    """Mit Bahnrückreise endet die Tour an deren Abfahrtsort; Etappen und Route führen nicht zusätzlich nach Hause.
+
+    Abenteuer 299 bis 301: Route Leer → Oldenburg bzw. Oldenburg → Leer → Oldenburg trotz Rückreise mit der Bahn.
+    """
+    if output.transport == TransportMode.public_transport or (points := return_points(ctx, output)) is None:
+        return
+    station, home = points
+    ends = [(output.stages[-1].end.lat, output.stages[-1].end.lon)]
+    if track := [point for rid in output.route_ids for point in ctx.deps.routes.get(rid, [])]:
+        ends.append((track[-1][0], track[-1][1]))
+    if any(
+        haversine_km(*end, home.lat, home.lon) <= DESTINATION_TOLERANCE_KM
+        and haversine_km(*end, station.lat, station.lon) > DESTINATION_TOLERANCE_KM
+        for end in ends
+    ):
+        raise ModelRetry(
+            f"Die Rückreise ab {station.name} erfolgt mit der Bahn, Etappen bzw. Route führen aber zusätzlich zurück "
+            f"nach {home.name}. Die Tour endet in {station.name}: Übernimm in `route_ids` nur die Route dorthin, keinen "
+            f"Rückweg. Ist der letzte Tag nur für die Bahnfahrt da, hat er `start` = `end` = {station.name} und 0 km."
+        )
+
+
+def check_return_date(output: AdventurePlan) -> None:
+    """Die Rückreise beginnt frühestens am letzten Tourtag.
+
+    Abenteuer 305: Rückfahrt ab Cuxhaven für den ersten statt den zweiten Tag abgefragt.
+    """
+    last = output.stages[-1]
+    if output.return_journey and output.return_journey.departure[:10] < last.date.isoformat():
+        raise ModelRetry(
+            f"Die Rückreise ({output.return_journey.departure}) liegt vor dem letzten Tourtag ({last.date}). Frage "
+            f"die Verbindung mit `find_train_connections` für den {last.date} neu ab und übernimm sie."
+        )
+
+
+def stage_too_short(stage: Stage) -> bool:
+    """Ist die angegebene Distanz kürzer als die Luftlinie der Etappe (mit Toleranz)?"""
+    return places_km(stage.start, stage.end) > STAGE_STRAIGHT_TOLERANCE * stage.distance_km + STAGE_STRAIGHT_SLACK_KM
+
+
 def check_stage_distances(output: AdventurePlan) -> None:
     """Keine Etappe ist kürzer als ihre Luftlinie. Bei einem Donau-Radweg verteilte gpt-5-mini die Etappen gleichmäßig
     (je 73 km) und mischte nachträglich Orte hinein: Tag 6 führte vom Chiemsee ~125 km zurück nach Donauwörth."""
@@ -1053,8 +1162,8 @@ def check_stage_distances(output: AdventurePlan) -> None:
         return
     wrong = []
     for stage in output.stages:
-        straight = haversine_km(stage.start.lat, stage.start.lon, stage.end.lat, stage.end.lon)
-        if straight > STAGE_STRAIGHT_TOLERANCE * stage.distance_km + STAGE_STRAIGHT_SLACK_KM:
+        if stage_too_short(stage):
+            straight = places_km(stage.start, stage.end)
             wrong.append(f"Tag {stage.day} ({stage.start.name} → {stage.end.name}: {stage.distance_km:g} km angegeben, "
                          f"{straight:.0f} km Luftlinie)")  # fmt: skip
     if wrong:
@@ -1209,6 +1318,34 @@ def check_no_plan_evasion(ctx: RunContext[AgentDeps]) -> None:
         )
 
 
+def check_tour_as_text(ctx: RunContext[AgentDeps], output: TextAnswer) -> None:
+    """Tour fertig recherchiert, aber nur als Text beantwortet: Der Plan fehlt dann in der Oberfläche.
+
+    Abenteuer 305: Route, Unterkunft, Wetter und Rückfahrt lagen vor, dann schrieb gpt-4.1-mini per `answer_user`
+    "Hier ist dein Abenteuerplan mit der Radtour über Bremerhaven". Ohne diese Behauptung kommt der Hinweis nur
+    einmal je Lauf, denn eine Frage zu Strecke und Unterkünften darf mit Text beantwortet werden.
+    """
+    run = current_run(ctx)
+    called = {
+        part.tool_name
+        for message in run
+        if isinstance(message, ModelResponse)
+        for part in message.parts
+        if isinstance(part, ToolCallPart)
+    }
+    if not route_results(ctx, run):
+        return
+    researched = {"find_accommodation", "get_weather"} <= called
+    if PLAN_CLAIMED.search(output.message) or (
+        researched and not output_rejected(ctx, "answer_user", TOUR_AS_TEXT_HINT)
+    ):
+        raise ModelRetry(
+            f"{TOUR_AS_TEXT_HINT}. Du hast die Tour schon berechnet: Gib sie jetzt vollständig über `final_plan` aus "
+            "(Etappen, route_ids, Unterkünfte, Wetter, gewünschte Bahnfahrt). Fehlt eine Angabe des Nutzers, frage "
+            "per `ask_user`."
+        )
+
+
 def check_connections_shown(ctx: RunContext[AgentDeps], output: TextAnswer) -> None:
     """Verbindungen hängt das Backend nur an, wenn sie in diesem Lauf abgefragt wurden (siehe runner)."""
     if not ctx.deps.train_queries and SHOWN_BELOW.search(output.message):
@@ -1289,6 +1426,7 @@ def validate_output(ctx: RunContext[AgentDeps], output: PlannerOutput) -> Planne
     if isinstance(output, TextAnswer):
         check_answer_complete(output)
         check_no_plan_evasion(ctx)
+        check_tour_as_text(ctx, output)
         check_connections_shown(ctx, output)
     if isinstance(output, TrainTripPlan):
         return check_train_trip(ctx, output)
@@ -1298,6 +1436,9 @@ def validate_output(ctx: RunContext[AgentDeps], output: PlannerOutput) -> Planne
     check_research_done(history_json, output)
     check_start_date(ctx, output)
     check_weather(history_json, output)
+    check_return_date(output)
+    output = rest_on_return_day(ctx, output)
+    check_return_by_train(ctx, output)
     check_named_route_used(ctx, output)
     check_named_route_kept(ctx, output)
     check_hut_tour(ctx, output)
@@ -1372,7 +1513,7 @@ def build_agent() -> Agent[AgentDeps, PlannerOutput]:
             Tool(sun_times),
             Tool(find_train_connections, prepare=offer_train_search),
         ],
-        retries=3,
+        retries={"tools": 3, "output": MAX_OUTPUT_RETRIES},
         defer_model_check=True,
     )
 
