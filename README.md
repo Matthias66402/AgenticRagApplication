@@ -2,6 +2,8 @@
 
 Eingeloggte Nutzer beschreiben ein Abenteuer in eigenen Worten, etwa „3 Tage Hüttenwanderung von Garmisch nach Innsbruck ab Freitag, Anreise mit der Bahn aus München“. Ein Planer-Agent entscheidet dann selbst, welche Tools er aufruft: Wissensbasis (RAG, über einen eigenen Recherche-Agenten), Geocoding, Routing, Wetter, Unterkunftssuche, Hüttentouren mit Hütten auf dem Weg, Gehzeit, Sonnenzeiten und Bahnverbindungen. Fehlen Angaben, fragt er nach. Den fertigen Plan prüft er auf Plausibilität.
 
+**Präsentation:** [Abenteuerplaner.odp](docs/Abenteuerplaner.odp) (13 Folien: Idee, Beispieltour, Technik, Messwerte)
+
 **Funktionen**
 
 - **Planung im Chat:** Der Agent arbeitet live sichtbar (jeder Tool-Aufruf mit Argumenten und Ergebnis) und passt den Plan bei Folgenachrichten an („Mach daraus 4 Tage“).
