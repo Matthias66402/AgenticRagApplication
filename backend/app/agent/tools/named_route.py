@@ -512,13 +512,23 @@ async def waymarked_relation_ways(
 
 
 def not_found_message(name: str, ranked: list[tuple[int, str]]) -> str:
-    """Hinweis mit den Routen nahe den Wegpunkten, Fernwege zuerst (international, national, regional, lokal)."""
+    """Hinweis mit den Routen nahe den Wegpunkten, Fernwege zuerst (international, national, regional, lokal).
+
+    Abenteuer 338: Statt des nicht gefundenen Heinewegs nahm gpt-4.1-mini den "Fernwanderweg Harz" aus der Liste, die
+    Etappe über den Brocken wurde damit 37 statt 20 km lang.
+    """
     candidates = list(dict.fromkeys(n for _, n in sorted(ranked) if n))[:MAX_CANDIDATES]
     names = ", ".join(f"„{n}“" for n in candidates)
     return (
         f"Keine ausgeschilderte Route „{name}“ nahe den Wegpunkten gefunden (OpenStreetMap). "
-        + (f"Routen dort: {names}. Erneut mit einem dieser Namen bzw. einem Teil davon aufrufen" if names else "")
-        + " oder ohne route_name routen."
+        + (
+            f"Routen dort: {names}. Meint einer dieser Namen denselben Weg (andere Schreibweise), erneut mit ihm bzw. "
+            "einem Teil davon aufrufen. Sonst keinen anderen Weg nehmen, sondern "
+            if names
+            else "Dann "
+        )
+        + f"mit denselben Wegpunkten ohne route_name routen und im Plan sagen, dass der Verlauf von „{name}“ nicht "
+        "gefunden wurde."
     )
 
 

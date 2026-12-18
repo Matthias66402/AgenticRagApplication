@@ -7,7 +7,7 @@ import httpx
 from pydantic_ai import RunContext
 
 from app.agent.deps import AgentDeps
-from app.agent.tools.common import http_error_message, response_json, tool_error
+from app.agent.tools.common import haversine_km, http_error_message, response_json, tool_error
 
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 
@@ -57,17 +57,32 @@ def _inside(item: dict[str, Any], area: dict[str, Any]) -> bool:
     return south <= float(item["lat"]) <= north and west <= float(item["lon"]) <= east
 
 
+def _type(item: dict[str, Any]) -> str:
+    return f"{item.get('category', '')}/{item.get('type', '')}"
+
+
+def _distance_km(a: dict[str, Any], b: dict[str, Any]) -> float:
+    return haversine_km(float(a["lat"]), float(a["lon"]), float(b["lat"]), float(b["lon"]))
+
+
 def _prefer_main_locality(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Gleichnamigen Ort vor die Gemeinde ziehen, in der er liegt.
 
     Ohne verknüpften Ortspunkt liefert Nominatim für eine Gemeinde den Mittelpunkt ihrer Fläche, bei großen
     Einheitsgemeinden oft kilometerweit vom Ort entfernt (Gemeinde Worpswede: mitten im Teufelsmoor). Die
     gleichnamige Ortschaft bzw. der Ortspunkt innerhalb der Gemeinde (höherer place_rank) liegt dagegen am Ortskern.
+
+    Bei Ilsenburg ist es umgekehrt: Die Gemeinde liegt am Ortskern, die Fläche des Ortsteils hat ihren Mittelpunkt 5 km
+    entfernt im Wald (Abenteuer 338: keine Bahnverbindung dorthin). Liegt ein gleichnamiger Bahnhof unter den
+    Treffern, rückt die Ortschaft deshalb nur vor, wenn sie nicht weiter von ihm entfernt ist als die Gemeinde.
     """
     ordered = list(items)
     for i, area in enumerate(ordered):
         if area.get("category") != "boundary":
             continue
+        stations = [
+            s for s in items if _type(s) in STATION_TYPES and s.get("name") == area.get("name") and _inside(s, area)
+        ]
         for j in range(i + 1, len(ordered)):
             locality = ordered[j]
             if (
@@ -75,6 +90,7 @@ def _prefer_main_locality(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 and locality.get("name") == area.get("name")
                 and locality.get("place_rank", 0) > area.get("place_rank", 0)
                 and _inside(locality, area)
+                and all(_distance_km(locality, s) <= _distance_km(area, s) for s in stations)
             ):
                 ordered.insert(i, ordered.pop(j))
                 return ordered
@@ -104,7 +120,7 @@ async def geocode(
         items = await nominatim_search(ctx, params)
         if not items and (fallback := station_fallback(place_name)):
             found = await nominatim_search(ctx, params | {"q": fallback})
-            items = [i for i in found if f"{i.get('category', '')}/{i.get('type', '')}" in STATION_TYPES]
+            items = [i for i in found if _type(i) in STATION_TYPES]
     except httpx.HTTPError as exc:
         return tool_error(http_error_message("Nominatim", exc))
 
@@ -113,7 +129,7 @@ async def geocode(
             "name": item.get("display_name", place_name),
             "lat": round(float(item["lat"]), 6),
             "lon": round(float(item["lon"]), 6),
-            "type": f"{item.get('category', '')}/{item.get('type', '')}",
+            "type": _type(item),
         }
         for item in _prefer_main_locality(items)
     ]

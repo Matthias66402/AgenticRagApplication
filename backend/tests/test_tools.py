@@ -118,6 +118,32 @@ async def test_geocode_prefers_locality_over_municipality_area(ctx) -> None:
 
 
 @respx.mock
+async def test_geocode_keeps_municipality_near_station(ctx) -> None:
+    """Abenteuer 338: Die Fläche des Ortsteils Ilsenburg hat ihren Mittelpunkt 5 km vom Ort entfernt im Wald."""
+    geocode_module._cache.clear()
+    box = ["51.7903", "51.8877", "10.5762", "10.7566"]
+    area = {"display_name": "Ilsenburg", "name": "Ilsenburg", "category": "boundary", "type": "administrative",
+            "boundingbox": box}  # fmt: skip
+    municipality = area | {"lat": "51.8667349", "lon": "10.6831785", "place_rank": 16}
+    district = area | {"lat": "51.8387750", "lon": "10.6289763", "place_rank": 18}
+    station = area | {
+        "lat": "51.8691916",
+        "lon": "10.6830061",
+        "place_rank": 30,
+        "category": "railway",
+        "type": "station",
+    }
+    respx.get(geocode_module.NOMINATIM_URL).respond(json=[municipality, station, district])
+    assert (await geocode(ctx, "Ilsenburg"))[0]["lat"] == 51.866735
+
+    # Liegt die Ortschaft näher am Bahnhof als die Gemeindemitte, rückt sie weiterhin vor
+    geocode_module._cache.clear()
+    swapped = [municipality | {"place_rank": 18}, station, district | {"place_rank": 16}]
+    respx.get(geocode_module.NOMINATIM_URL).respond(json=swapped[::-1])
+    assert (await geocode(ctx, "Ilsenburg"))[0]["lat"] == 51.866735
+
+
+@respx.mock
 async def test_geocode_finds_station_without_main_station_name(ctx) -> None:
     """Leer heißt in OpenStreetMap "Leer (Ostfriesland)": "Leer Hbf" findet nichts, "Bahnhof Leer" den Bahnhof."""
     geocode_module._cache.clear()

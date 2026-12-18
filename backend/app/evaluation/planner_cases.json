@@ -112,6 +112,15 @@
       "journeys": true
     },
     {
+      "id": "wandern-bahnanreise-vortag",
+      "message": "Ich möchte in zehn Tagen mit dem Zug von Oldenburg nach Ilsenburg fahren, dort in einem günstigen Hotel übernachten, am nächsten Tag eine Wanderung auf dem Heineweg über den Brocken nach Schierke wandern, dort auch übernachten und am Folgetag ab 14:00 Uhr mit öffentlichen Verkehrsmitteln zurück nach Oldenburg fahren.",
+      "expected_output": "final_plan",
+      "transport": "hiking",
+      "duration_days": 3,
+      "journeys": true,
+      "via": {"lat": 51.7991, "lon": 10.6156, "km": 1.0}
+    },
+    {
       "id": "bahnauskunft",
       "message": "Welche Zugverbindungen gibt es morgen gegen 9 Uhr von Oldenburg nach Hannover?",
       "expected_output": "answer_user",

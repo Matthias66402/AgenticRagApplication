@@ -47,7 +47,7 @@ def call(tool: str, model: str = "gpt-5-mini") -> ModelResponse:
 
 def test_plan_checks() -> None:
     case = {"id": "t", "expected_output": "final_plan", "transport": "hiking", "duration_days": 2}
-    data = make_plan(days=2, accommodation="hut") | {"route_ids": ["r-1"], "packing_tips": ["Regenjacke"]}
+    data = make_plan(days=2, accommodation="hut") | {"route_ids": ["r-1"], "safety_notes": []}
     data["stages"][0]["accommodation"] = {"name": "Meilerhütte", "type": "hut", "lat": 47.4, "lon": 11.1}
     plan = AdventurePlan.model_validate(data)
     found = ModelRequest(parts=[ToolReturnPart("find_accommodation", {"results": [{"name": "Meilerhütte"}]})])
@@ -61,6 +61,17 @@ def test_plan_checks() -> None:
     # Nur eine Suche des Recherche-Agenten statt der beiden Pflichtsuchen
     single = ModelRequest(parts=[ToolReturnPart("research_knowledge", {"queries": ["Harz"]})])
     assert check_output(case, plan, [found, single], deps({"r-1": []}))["knowledge_searches"] is False
+
+
+def test_via_check() -> None:
+    case = {"expected_output": "final_plan", "via": {"lat": 51.7991, "lon": 10.6156, "km": 1.0}}
+    routes = {
+        "over": [[51.869, 10.683], [51.7991, 10.6156], [51.765, 10.660]],
+        "past": [[51.869, 10.683], [51.765, 10.660]],
+    }
+    for route_id, expected in (("over", True), ("past", False)):
+        plan = AdventurePlan.model_validate(make_plan() | {"route_ids": [route_id]})
+        assert check_output(case, plan, [], deps(routes))["via"] is expected
 
 
 def test_doubled_share() -> None:

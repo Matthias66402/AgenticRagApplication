@@ -31,7 +31,8 @@ RECENT_USER_MESSAGES = 4
 INSTRUCTIONS = """\
 Du bereitest Anfragen an einen Outdoor-Tourenplaner vor. Bestimme die Orte, die der Planer für die NEUE Nachricht
 des Nutzers per Geocoding (OpenStreetMap) nachschlagen muss, und nur diese:
-- Tour: Start und Ziel (bei einer Rundtour nur der Start), ausdrücklich genannte Zwischenziele.
+- Tour: Start und Ziel (bei einer Rundtour nur der Start), ausdrücklich genannte Zwischenziele, auch Gipfel und Pässe.
+  Beispiel: "Wanderung von Ilsenburg über den Brocken nach Schierke" → "Ilsenburg", "Brocken", "Schierke".
 - Reine Bahnauskunft (Zug, Bahn, Bus, ÖPNV ohne Tour): Abfahrts- und Zielbahnhof. Nennt der Nutzer nur eine Stadt,
   hänge " Hbf" an (z. B. "Augsburg Hbf"); nennt er eine Adresse, übernimm sie.
 - Mit Rad oder zu Fuß zum Bahnhof und dann mit dem Zug weiter: Start, Abfahrtsbahnhof UND Zielbahnhof. Der

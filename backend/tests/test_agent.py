@@ -107,6 +107,8 @@ def make_plan(distance_km: float = 15.0, days: int = 1, accommodation: str | Non
         ],
         "route_ids": [],
         "weather_summary": "Sonnig, 5-15 °C.",
+        "packing_tips": ["Regenjacke"],
+        "safety_notes": ["Notruf 112"],
         "sources": ["Testquelle"],
     }
 
@@ -1370,3 +1372,37 @@ def test_plan_must_not_route_over_places_in_blocked_section() -> None:
         check_blocked_sections(ctx, plan)
     honest = "Die Route umfährt den Afsluitdijk (Kornwerderzand), er ist laut Kartendaten nicht befahrbar."
     check_blocked_sections(ctx, plan.model_copy(update={"summary": honest}))
+
+
+@respx.mock
+async def test_train_arrival_day_is_planned_without_retry(
+    client: httpx.AsyncClient, user_headers: dict[str, str]
+) -> None:
+    """Abenteuer 338: Tag 1 nur Bahnanreise als "München → Garmisch, 0 km". Früher wies die Prüfung das zurück und der
+    Lauf endete mit "Exceeded maximum output retries"; jetzt geht schon der erste Entwurf durch."""
+    trip = one_trip(utc(JOURNEY["departure"]), utc(JOURNEY["arrival"]))
+    respx.get(get_settings().transit_api_url).respond(json={"itineraries": [trip]})
+    adventure = (await client.post("/api/adventures", headers=user_headers, json={})).json()
+    munich = {"name": "München", "lat": 48.14, "lon": 11.56}
+    plan = make_plan(days=2, accommodation="hotel") | {"start": munich, "outbound_journey": JOURNEY}
+    hotel = {"name": "Testhotel", "type": "hotel", "lat": 47.49, "lon": 11.09}
+    plan["stages"][0] |= {"start": munich, "distance_km": 0, "accommodation": hotel}
+    connection_args = {
+        "from_name": "München", "from_lat": 48.14, "from_lon": 11.56,
+        "to_name": "Garmisch", "to_lat": 47.49, "to_lon": 11.09, "date": TOMORROW.isoformat(),
+    }  # fmt: skip
+    model = scripted_model(
+        ("research_knowledge", RESEARCH), WEATHER, ("find_train_connections", connection_args), ("final_plan", plan)
+    )
+    with planner_agent.override(model=model):
+        response = await client.post(
+            f"/api/chat/{adventure['id']}",
+            headers=user_headers,
+            json={"message": "Morgen mit dem Zug nach Garmisch, dort im Hotel übernachten, am nächsten Tag wandern"},
+        )
+    events = parse_sse(response.text)
+    assert events[-2]["type"] == "plan", events
+    first = events[-2]["plan"]["stages"][0]
+    assert (first["start"]["name"], first["end"]["name"], first["distance_km"]) == ("Garmisch", "Garmisch", 0)
+    assert first["accommodation"]["name"] == "Testhotel"
+    assert events[-2]["plan"]["start"]["name"] == "Garmisch"

@@ -21,16 +21,24 @@ from pydantic_ai import (
 from app.agent.plan_schema import AdventurePlan, TextAnswer
 from app.agent.planner import (
     check_daily_distance,
+    check_journeys_found,
     check_journeys_searched,
+    check_outbound_date,
+    check_plan_details,
     check_return_by_train,
     check_return_date,
     check_stage_distances,
     check_tour_as_text,
     check_tour_complete,
+    check_via_places,
+    note_unfollowed_trail,
     offer_hiking_time,
+    rest_on_arrival_day,
     rest_on_return_day,
+    unfollowed_trails,
+    via_places,
 )  # fmt: skip
-from app.agent.tools.named_route import missing_route_names, named_way, split_route_names
+from app.agent.tools.named_route import missing_route_names, named_way, not_found_message, split_route_names
 from app.agent.tools.stages import (
     DailyDistance,
     long_climbs,
@@ -329,6 +337,245 @@ def test_no_ride_home_with_train_return() -> None:
             check_return_by_train(ctx, plan)
     check_return_by_train(ctx, leer_tour(LEER, 0, "r-hin"))
     check_return_by_train(ctx, leer_tour(OLDENBURG, 60.1, "r-hin", "r-zurueck", journey=False))
+
+
+ILSENBURG = {"name": "Ilsenburg", "lat": 51.869, "lon": 10.683}
+SCHIERKE = {"name": "Schierke", "lat": 51.765, "lon": 10.660}
+BROCKEN = {"name": "Brocken, Schierke, Wernigerode", "lat": 51.7991, "lon": 10.6156}
+HARZ = (
+    "Ich möchte am 02.01.2027 mit dem Zug nach Ilsenburg fahren, dort in einem günstigen Hotel übernachten, am nächsten "
+    "Tag eine Wanderung auf dem Heineweg  über den Brocken nach Schierke wandern, dort auch übernachten und am Folgetag "
+    "ab 14:00 Unr mit öffentlichen Verkehrsmitteln zurück nach Oldenburg fahren."
+)
+
+
+def harz_context(text: str = HARZ, *extra: ModelMessage) -> Any:
+    """Abenteuer 338: Bahnabfrage Oldenburg → Ilsenburg sowie die Route direkt und über den Brocken."""
+    connection = {"departure": "2027-01-01T22:19", "arrival": "2027-01-02T07:33"}
+    args = {
+        f"{side}_{key}": place[key]
+        for side, place in (("from", OLDENBURG), ("to", ILSENBURG))
+        for key in ("name", "lat", "lon")
+    }
+    start, end = [51.869, 10.683], [51.765, 10.660]
+    return SimpleNamespace(
+        messages=[
+            *prompt(text),
+            ModelResponse(parts=[ToolCallPart("find_train_connections", args, tool_call_id="t")]),
+            ModelRequest(
+                parts=[ToolReturnPart("find_train_connections", {"connections": [connection]}, tool_call_id="t")]
+            ),
+            *extra,
+        ],
+        deps=SimpleNamespace(
+            routes={"r-brocken": [start, [51.7991, 10.6156], end], "r-direkt": [start, [51.80, 10.655], end]}
+        ),
+    )
+
+
+def harz_tour(first_km: float = 0, *route_ids: str, departure: str = "2027-01-01T22:19") -> AdventurePlan:
+    plan = make_plan(days=3, accommodation="hotel") | {
+        "start": OLDENBURG, "destination": SCHIERKE, "start_date": "2027-01-02", "route_ids": list(route_ids),
+    }  # fmt: skip
+    legs = ((OLDENBURG, ILSENBURG, first_km), (ILSENBURG, SCHIERKE, 14.6), (SCHIERKE, SCHIERKE, 0))
+    for day, (stage, (start, end, km)) in enumerate(zip(plan["stages"], legs, strict=True), start=2):
+        stage |= {"start": start, "end": end, "distance_km": km, "date": f"2027-01-0{day}"}
+    times = {"departure": departure, "arrival": "2027-01-02T07:33"}
+    leg = times | {"line": "RE1", "from_stop": "Oldenburg(Oldb) Hbf", "to_stop": "Ilsenburg"}
+    plan["outbound_journey"] = times | {"duration_minutes": 554, "transfers": 0, "legs": [leg]}
+    return AdventurePlan.model_validate(plan)
+
+
+def geocoded(name: str, *hits: dict[str, Any]) -> list[ModelMessage]:
+    return [
+        ModelResponse(parts=[ToolCallPart("geocode", {"place_name": name}, tool_call_id=f"g-{name}")]),
+        ModelRequest(parts=[ToolReturnPart("geocode", list(hits), tool_call_id=f"g-{name}")]),
+    ]
+
+
+def test_train_arrival_day_is_not_a_stage() -> None:
+    """Abenteuer 338: Anreisetag als Etappe "Oldenburg → Ilsenburg, 0 km" führte zum Abbruch."""
+    ctx = harz_context()
+    plan = harz_tour(0, "r-brocken")
+    with pytest.raises(ModelRetry):
+        check_stage_distances(plan)
+    fixed = rest_on_arrival_day(ctx, plan)
+    first = fixed.stages[0]
+    assert (first.start.name, first.end.name, first.distance_km) == ("Ilsenburg", "Ilsenburg", 0)
+    assert fixed.start.name == "Ilsenburg"
+    assert fixed.stages[1:] == plan.stages[1:]
+    check_stage_distances(fixed)
+
+
+def test_arrival_day_needs_matching_train() -> None:
+    """Ohne passende Verbindung oder mit echter Strecke am Anreisetag bleibt die Etappe unverändert."""
+    plan = harz_tour(0)
+    without_train = plan.model_copy(update={"outbound_journey": None})
+    ctx = harz_context("Mit dem Rad von Oldenburg in den Harz")
+    assert rest_on_arrival_day(ctx, without_train) == without_train
+    for unchanged in (harz_tour(135.8), harz_tour(0, departure="2027-01-02T09:00")):
+        assert rest_on_arrival_day(harz_context(), unchanged) == unchanged
+
+
+def test_train_day_without_connection_in_plan() -> None:
+    """Keine Verbindung im Plan (Fahrplan fehlt): Der Bahntag führt trotzdem nicht zum Abbruch."""
+    ctx = harz_context()
+    plan = harz_tour(0, "r-brocken").model_copy(update={"outbound_journey": None})
+    assert rest_on_arrival_day(ctx, plan).stages[0].start.name == "Ilsenburg"
+    # Führt die Route des Plans über beide Orte, fehlt nur die Distanz einer echten Etappe
+    ctx.deps.routes["r-brocken"] = [[53.148, 8.213], [51.869, 10.683]]
+    assert rest_on_arrival_day(ctx, plan) == plan
+
+
+def test_hint_lists_found_connections() -> None:
+    """Abenteuer 338, nachgespielt: Nach "stammt aus keinem Ergebnis" erfand das Modell viermal eine Verbindung."""
+    ctx = harz_context()
+    ctx.deps.today = dt.date(2026, 12, 18)
+    journey = harz_tour(departure="2027-01-02T10:00").outbound_journey
+    with pytest.raises(ModelRetry, match="Oldenburg → Ilsenburg: 2027-01-01T22:19 → 2027-01-02T07:33") as hint:
+        check_journeys_found(ctx, {}, {"Rückreise": journey})
+    assert "Rückreise: Tourziel → Wohnort" in str(hint.value)
+
+
+def test_distance_hint_names_train_day() -> None:
+    """Der Hinweis trieb das Modell in Abenteuer 338 zu einer Radroute; mit Bahnwunsch nennt er die Lösung."""
+    plan = harz_tour(135.8)
+    with pytest.raises(ModelRetry, match="`start` = `end` = Ilsenburg, 0 km") as with_train:
+        check_stage_distances(plan, by_train=True)
+    assert "Die Bahnfahrt ist keine Etappe" in str(with_train.value)
+    with pytest.raises(ModelRetry) as without:
+        check_stage_distances(plan)
+    assert "Bahnfahrt" not in str(without.value)
+
+
+def test_outbound_journey_not_before_first_day() -> None:
+    """Abenteuer 338: Anreise "am 02.01." mit Abfahrt am 01.01. um 22:19 Uhr."""
+    with pytest.raises(ModelRetry, match="Abfahrt 2027-01-01T22:19, die Tour beginnt am 2027-01-02"):
+        check_outbound_date(harz_context(), harz_tour())
+    with pytest.raises(ModelRetry):
+        check_outbound_date(harz_context("Mit der Bahn in den Harz, aber kein Nachtzug"), harz_tour())
+    check_outbound_date(harz_context(), harz_tour(departure="2027-01-02T09:12"))
+    check_outbound_date(harz_context(), harz_tour().model_copy(update={"outbound_journey": None}))
+    for text in ("Anreise mit dem Nachtzug", "Anreise mit der Bahn schon am Vortag", "Mit dem Zug am Abend vorher hin"):
+        check_outbound_date(harz_context(text), harz_tour())
+    # Gibt es keine andere Verbindung, geht der Plan beim zweiten Mal durch
+    check_outbound_date(rejected(harz_context(), "Die Anreise beginnt vor dem ersten Tourtag: …"), harz_tour())
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (HARZ, ["Brocken"]),
+        ("Rundtour ab Oldenburg. Sie soll über Bad Zwischenahn gehen", ["Bad Zwischenahn"]),
+        ("Mit dem Rad von Bremen via Verden nach Celle", ["Verden"]),
+        ("Über den Fernpass nach Imst und über das Timmelsjoch zurück", ["Fernpass", "Timmelsjoch"]),
+        ("Anreise mit dem Zug und dann über den Wurmberg wandern", ["Wurmberg"]),
+        ("Mit dem Zug über Hannover nach Ilsenburg", []),
+        ("Nach Leer, aber nicht über Westerstede", []),
+        ("Über Weihnachten drei Tage über die Alpen, über Nacht auf Hütten", []),
+        ("Über den Heineweg nach Schierke", []),  # Weg, kein Ort: dafür gibt es route_name
+        ("Auf der Via Claudia Augusta nach Verona", []),
+        ("Ich freue mich über Vorschläge", []),
+        ("Wanderung über 20 km", []),
+    ],
+)
+def test_via_places(text: str, expected: list[str]) -> None:
+    assert via_places(text) == expected
+
+
+def test_route_passes_named_via_place() -> None:
+    """Abenteuer 338: "über den Brocken", die Route führte daran vorbei und der Plan behauptete das Gegenteil."""
+    found = geocoded("Brocken", BROCKEN)
+    with pytest.raises(ModelRetry, match=r"Brocken \(noch nicht per `geocode` gesucht\)"):
+        check_via_places(harz_context(), harz_tour(0, "r-direkt"))
+    with pytest.raises(ModelRetry, match=r"Brocken \(\d\.\d km abseits der Route\)"):
+        check_via_places(harz_context(HARZ, *found), harz_tour(0, "r-direkt"))
+    # Ohne route_ids zählt wie beim Speichern die zuletzt berechnete Route
+    with pytest.raises(ModelRetry, match="abseits der Route"):
+        check_via_places(harz_context(HARZ, *found), harz_tour(0))
+    check_via_places(harz_context(HARZ, *found), harz_tour(0, "r-brocken"))
+    # Lässt sich der Ort nicht einbinden, geht der Plan beim zweiten Mal durch
+    hint = "Die Route führt nicht über ein vom Nutzer genanntes Zwischenziel: …"
+    again = harz_context(HARZ, *found)
+    rejected_harz = SimpleNamespace(messages=rejected(again, hint).messages, deps=again.deps)
+    check_via_places(rejected_harz, harz_tour(0, "r-direkt"))
+
+
+def test_via_place_of_earlier_plan_is_not_enforced() -> None:
+    """Nach einem fertigen Plan darf der Nutzer das Zwischenziel fallen lassen."""
+    change = [ModelResponse(parts=[ToolCallPart("final_plan", {}, tool_call_id="f")]), *prompt("Bitte kürzer")]
+    check_via_places(harz_context(HARZ, *change), harz_tour(0, "r-direkt"))
+
+
+def test_unknown_trail_is_not_replaced_by_another() -> None:
+    """Abenteuer 338: Statt des Heinewegs wurde der deutlich längere Fernwanderweg Harz geroutet."""
+    message = not_found_message("Heineweg", [(2, "Fernwanderweg Harz"), (1, "E11")])
+    assert "Routen dort: „E11“, „Fernwanderweg Harz“" in message
+    assert "Sonst keinen anderen Weg nehmen, sondern mit denselben Wegpunkten ohne route_name routen" in message
+    assert not_found_message("Heineweg", []).endswith(
+        "Dann mit denselben Wegpunkten ohne route_name routen und im Plan sagen, dass der Verlauf von „Heineweg“ "
+        "nicht gefunden wurde."
+    )
+
+
+def routed(route_name: str | None = None, **result: Any) -> list[ModelMessage]:
+    args = {"route_name": route_name} if route_name else {}
+    return [
+        ModelResponse(parts=[ToolCallPart("plan_route", args, tool_call_id="r")]),
+        ModelRequest(parts=[ToolReturnPart("plan_route", {"route_id": "r-brocken"} | result, tool_call_id="r")]),
+    ]
+
+
+def test_plan_needs_packing_and_safety() -> None:
+    """Abenteuer 338: im Januar auf den Brocken ohne Sicherheitshinweise."""
+    ctx = harz_context("Wanderung ab Ilsenburg")
+    plan = harz_tour(0, "r-brocken")
+    check_plan_details(ctx, plan)
+    with pytest.raises(ModelRetry, match="`safety_notes` ist leer") as hint:
+        check_plan_details(ctx, plan.model_copy(update={"safety_notes": [" "]}))
+    assert "packing_tips" not in str(hint.value)
+    empty = plan.model_copy(update={"packing_tips": [], "safety_notes": []})
+    with pytest.raises(ModelRetry, match="`packing_tips` und `safety_notes` ist leer") as hint:
+        check_plan_details(ctx, empty)
+    check_plan_details(rejected(ctx, str(hint.value)), empty)  # einmal je Lauf
+
+
+def test_plan_does_not_claim_unknown_trail() -> None:
+    """Abenteuer 338: "auf dem Heineweg", obwohl dessen Verlauf nicht gefunden wurde."""
+    claimed = harz_tour(0, "r-brocken").model_copy(update={"summary": "Am 3. Januar auf dem Heineweg. Dann zurück."})
+    with pytest.raises(ModelRetry, match='route_name "Heineweg" auf'):
+        check_plan_details(harz_context(HARZ, *routed()), claimed)
+    ctx = harz_context(HARZ, *routed("Heineweg"))
+    with pytest.raises(ModelRetry, match="Der Verlauf wurde nicht gefunden") as hint:
+        check_plan_details(ctx, claimed)
+    # Bleibt das Modell dabei, ergänzt der Code den Hinweis, aber nur einmal
+    check_plan_details(rejected(ctx, str(hint.value)), claimed)
+    noted = note_unfollowed_trail(ctx, claimed)
+    assert noted.summary.endswith("ohne den Verlauf von „Heineweg“ berechnet und kann davon abweichen.")
+    assert note_unfollowed_trail(ctx, noted) == noted
+
+    honest = claimed.model_copy(update={"summary": "Der Verlauf des Heinewegs wurde nicht gefunden."})
+    check_plan_details(ctx, honest)
+    assert note_unfollowed_trail(ctx, honest) == honest
+    # Folgt die Route einem Weg, darf der Plan ihn nennen
+    followed = harz_context(HARZ, *routed("Heineweg", named_route={"routes": ["Heinrich-Heine-Weg"]}))
+    check_plan_details(followed, claimed)
+    assert note_unfollowed_trail(followed, claimed) == claimed
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (HARZ, ["Heineweg"]),
+        ("Entlang des Goldsteigs und Rennsteigs", ["Goldsteig", "Rennsteig"]),
+        ("Auf dem Radweg hin, anderer Rückweg, möglichst ein Höhenweg oder Fernwanderweg", []),
+        ("Unterwegs mit steilem Anstieg, kein Umweg, Klettersteig vermeiden", []),
+        ("Ab Lindenweg 5 in Oldenburg", []),
+        ("Wandern, aber nicht auf dem Heineweg", []),
+    ],
+)
+def test_unfollowed_trails(text: str, expected: list[str]) -> None:
+    assert unfollowed_trails(harz_context(text, *routed()), harz_tour(0, "r-brocken")) == expected
 
 
 def test_return_journey_not_before_last_day() -> None:

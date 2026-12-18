@@ -49,7 +49,7 @@ from app.agent.deps import AgentDeps
 from app.agent.graph import planner_graph
 from app.agent.intake import intake_agent
 from app.agent.plan_schema import AdventurePlan, ClarificationQuestion, TextAnswer, TrainTripPlan
-from app.agent.planner import planner_agent
+from app.agent.planner import planner_agent, segment_km
 from app.agent.research import research_agent
 from app.agent.tools.common import haversine_km
 from app.agent.tools.named_route import normalize
@@ -220,6 +220,14 @@ def check_output(case: dict[str, Any], output: Any, messages: list[ModelMessage]
             checks["doubled_share"] = loop_within(output.route_ids, deps, max_share)
         if case.get("journeys"):
             checks["journeys"] = output.outbound_journey is not None and output.return_journey is not None
+            if output.outbound_journey is not None:
+                checks["outbound_date"] = output.outbound_journey.departure[:10] >= output.start_date.isoformat()
+        if via := case.get("via"):  # {"lat", "lon", "km"}: Die Route führt höchstens so weit daran vorbei
+            checks["via"] = any(
+                segment_km([via["lat"], via["lon"]], a, b) <= via["km"]
+                for rid in output.route_ids
+                for a, b in itertools.pairwise(deps.routes.get(rid, []))
+            )
     if isinstance(output, TrainTripPlan) and case.get("access"):
         checks["access"] = output.access is not None
     if isinstance(output, TextAnswer) and case.get("train_query"):
